@@ -240,6 +240,7 @@ export interface DualPassParams {
   clauses: IndexedClause[];
   vagueHits: VagueTermHit[];
   startedAt: number;
+  model?: string;
 }
 
 /**
@@ -248,6 +249,8 @@ export interface DualPassParams {
  * Layer 2: Skeptical Adversarial Assumption Auditor (Pass 2) + Deterministic 5-Pillar Guardrail
  * Layer 3: Confidence-Gated HITL Triage classification
  */
+
+
 export async function runDualPassGeminiAnalysis(
   params: DualPassParams
 ): Promise<BriefAnalysisResult> {
@@ -256,8 +259,16 @@ export async function runDualPassGeminiAnalysis(
     throw new Error('GEMINI_API_KEY is missing.');
   }
 
-  const primaryModel = process.env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
-  const fallbackModel = process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const explicitModel = params.model?.trim();
+  const primaryModel = explicitModel || process.env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+  const envFallback = process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const pass2BackupModel =
+    envFallback !== primaryModel
+      ? envFallback
+      : primaryModel === 'gemini-3.5-flash-lite'
+        ? 'gemini-3.1-flash-lite'
+        : 'gemini-3.5-flash-lite';
+
   const ai = new GoogleGenAI({ apiKey });
 
   const preset = getPresetById(params.presetId);
@@ -321,19 +332,21 @@ Extract grounded requirements, deliverables checklist, and prioritized client qu
       label: `Pass 1 (${primaryModel})`,
     });
   } catch (primaryErr) {
-    if (fallbackModel === primaryModel) {
+    // When route.ts drives the model cascade via params.model, throw immediately
+    // so route.ts advances to the next candidate without duplicate retries.
+    if (explicitModel || envFallback === primaryModel) {
       throw primaryErr;
     }
-    modelUsed = fallbackModel;
+    modelUsed = envFallback;
     pass1Result = await generateStructured<Pass1SchemaResponse>({
       ai,
-      model: fallbackModel,
+      model: envFallback,
       systemInstruction: pass1SystemInstruction,
       userPrompt: pass1UserPrompt,
       schema: pass1Schema,
-      label: `Pass 1 Fallback (${fallbackModel})`,
+      label: `Pass 1 Fallback (${envFallback})`,
     });
-    warning = `Primary model (${primaryModel}) was busy; completed smoothly using ${fallbackModel}.`;
+    warning = `Primary model (${primaryModel}) was busy; completed smoothly using ${envFallback}.`;
   }
 
   const rawRequirements: RawRequirementInput[] = (pass1Result.requirements ?? []).map((r) => ({
@@ -405,16 +418,16 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
         label: `Pass 2 Audit (${modelUsed})`,
       });
     } catch {
-      // If Pass 2 fails on primary, try fallback model once before proceeding with guardrail only
-      if (modelUsed !== fallbackModel) {
+      // If Pass 2 fails on active model, try backup model once before proceeding with guardrail only
+      if (modelUsed !== pass2BackupModel) {
         try {
           pass2Result = await generateStructured<Pass2SchemaResponse>({
             ai,
-            model: fallbackModel,
+            model: pass2BackupModel,
             systemInstruction: pass2SystemInstruction,
             userPrompt: pass2UserPrompt,
             schema: PASS2_AUDIT_SCHEMA,
-            label: `Pass 2 Audit Fallback (${fallbackModel})`,
+            label: `Pass 2 Audit Fallback (${pass2BackupModel})`,
           });
         } catch {
           pass2Result = null;

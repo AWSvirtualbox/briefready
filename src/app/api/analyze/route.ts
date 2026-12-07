@@ -6,6 +6,20 @@ import { MAX_INPUT_CHARS, normalizeInput, scanVagueTerms, tokenizeClauses } from
 import { type PresetId } from '@/lib/types';
 
 //export const runtime = 'nodejs';
+//the only change i did is i comment out this line 8.
+
+type LiveAnalysisResult = Awaited<ReturnType<typeof runDualPassGeminiAnalysis>>;
+
+// Ordered by free-tier throughput and availability
+const FALLBACK_MODEL_CHAIN = [
+  'gemini-3.5-flash-lite',
+  'gemini-3.1-flash-lite',
+  'gemini-3.8-flash',
+  'gemini-3.6-flash',
+] as const;
+
+// Cap total cascade wait time so Vercel serverless functions never hit 504 timeout
+const MAX_CASCADE_BUDGET_MS = 12_000;
 
 // Lightweight in-memory sliding-window rate limiter (stateless-friendly, zero DB)
 const RATE_WINDOW_MS = 60_000;
@@ -37,12 +51,43 @@ function resolvePresetId(candidate: unknown): PresetId {
   return 'general';
 }
 
+function buildModelCandidates(): string[] {
+  const configured = process.env.GEMINI_MODEL?.trim();
+  const rawList = configured
+    ? [configured, ...FALLBACK_MODEL_CHAIN]
+    : [...FALLBACK_MODEL_CHAIN];
+  return Array.from(new Set(rawList));
+}
+
+function classifyGeminiError(err: unknown): { retryable: boolean; cleanReason: string } {
+  const record = err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+  const status = Number(record.status ?? record.code ?? 0);
+  const rawMessage = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+
+  if (status === 429 || rawMessage.includes('429') || /quota|rate.?limit/i.test(rawMessage)) {
+    return { retryable: true, cleanReason: '429 rate limit' };
+  }
+  if (
+    status === 503 ||
+    status === 502 ||
+    status === 504 ||
+    rawMessage.includes('503') ||
+    /unavailable|high demand|overloaded|timeout/i.test(rawMessage)
+  ) {
+    return { retryable: true, cleanReason: '503 high demand' };
+  }
+  if (status === 401 || status === 403 || /api key|permission/i.test(rawMessage)) {
+    return { retryable: false, cleanReason: 'API key authentication error' };
+  }
+  return { retryable: false, cleanReason: 'upstream model error' };
+}
+
 export async function GET() {
   return NextResponse.json({
     status: 'ok',
     service: 'BriefReady Analyze API',
     mockMode: process.env.MOCK_AI === 'true',
-    modelConfigured: process.env.GEMINI_MODEL || 'gemini-3.8-flash',
+    modelConfigured: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
     maxChars: MAX_INPUT_CHARS,
   });
 }
@@ -128,22 +173,57 @@ export async function POST(request: NextRequest) {
   const clauses = tokenizeClauses(normalizedInput);
   const vagueHits = scanVagueTerms(clauses);
 
+  // Explicit, race-condition-free model cascade across live Gemini endpoints
+  const candidates = buildModelCandidates();
+  let liveResult: LiveAnalysisResult | null = null;
+  let lastReason = 'upstream model error';
+
   try {
-    const liveResult = await runDualPassGeminiAnalysis({
-      normalizedInput,
-      presetId,
-      clauses,
-      vagueHits,
-      startedAt,
-    });
+    for (let i = 0; i < candidates.length; i++) {
+      const model = candidates[i];
+
+      if (i > 0 && Date.now() - startedAt > MAX_CASCADE_BUDGET_MS) {
+        lastReason = 'live AI latency budget exceeded';
+        break;
+      }
+
+      try {
+        liveResult = await runDualPassGeminiAnalysis({
+          normalizedInput,
+          presetId,
+          clauses,
+          vagueHits,
+          startedAt,
+          model,
+        });
+        break;
+      } catch (err) {
+        const { retryable, cleanReason } = classifyGeminiError(err);
+        lastReason = cleanReason;
+
+        if (retryable && i < candidates.length - 1) {
+          console.warn(
+            `[BriefReady /api/analyze] ${model} failed (${cleanReason}), trying ${candidates[i + 1]}...`
+          );
+          continue;
+        }
+        throw err;
+      }
+    }
+
+    if (!liveResult) {
+      throw new Error(lastReason);
+    }
+
     return NextResponse.json(liveResult, { status: 200 });
   } catch (err) {
-    const message = err instanceof Error ? err.message : 'Unknown Gemini API error';
-    console.error('[BriefReady /api/analyze] Falling back to offline guardrail:', message);
+    const { cleanReason } = classifyGeminiError(err);
+    const finalReason = lastReason !== 'upstream model error' ? lastReason : cleanReason;
+    console.error('[BriefReady /api/analyze] Falling back to offline guardrail:', finalReason);
 
     const fallbackResult = runOfflineFallback(normalizedInput, presetId, {
       mode: 'offline_fallback',
-      warning: `Live AI temporarily unavailable (${message.slice(0, 120)}). Completed via deterministic offline guardrail.`,
+      warning: `Live AI temporarily unavailable (${finalReason}). Completed via deterministic offline guardrail.`,
       startedAt,
     });
     return NextResponse.json(fallbackResult, { status: 200 });

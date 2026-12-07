@@ -1,6 +1,6 @@
 'use client';
 
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AlertCircle,
   AlertTriangle,
@@ -9,14 +9,23 @@ import {
   FileSearch,
   HelpCircle,
   Info,
-  MessageSquareText,
+  ShieldCheck,
 } from 'lucide-react';
+import AuditInspectorModal from '@/components/AuditInspectorModal';
 import BucketSection from '@/components/BucketSection';
+import ClientQuestions from '@/components/ClientQuestions';
 import DeliverablesChecklist from '@/components/DeliverablesChecklist';
-import Header from '@/components/Header';
+import Header, { type CopyExportFormat } from '@/components/Header';
 import HitleTriageBar from '@/components/HitleTriageBar';
 import InputComposer from '@/components/InputComposer';
 import SourcePane, { type HighlightTone } from '@/components/SourcePane';
+import {
+  copyToClipboard,
+  formatBriefAsMarkdown,
+  formatBriefAsPlainText,
+  formatQuestionsForEmail,
+  formatQuestionsForWhatsApp,
+} from '@/lib/exporter';
 import { calculateClarityScore } from '@/lib/guardrail';
 import type {
   BriefAnalysisResult,
@@ -24,6 +33,7 @@ import type {
   DeliverableItem,
   ExtractedRequirement,
   PresetId,
+  QuestionPriority,
 } from '@/lib/types';
 
 interface TriageUndoRecord {
@@ -40,6 +50,18 @@ interface TriageUndoRecord {
   addedQuestionId?: string;
 }
 
+interface PersistedWorkspaceState {
+  version: 1;
+  rawInput: string;
+  presetId: PresetId;
+  result: BriefAnalysisResult | null;
+  triageUndoStack: TriageUndoRecord[];
+  isComposerCollapsed: boolean;
+  savedAt: string;
+}
+
+const WORKSPACE_STORAGE_KEY = 'briefready_workspace_v1';
+
 export default function HomePage() {
   const [rawInput, setRawInput] = useState('');
   const [presetId, setPresetId] = useState<PresetId>('marketing_site');
@@ -47,32 +69,97 @@ export default function HomePage() {
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [isComposerCollapsed, setIsComposerCollapsed] = useState(false);
+  const [hasHydratedStorage, setHasHydratedStorage] = useState(false);
 
   // Mobile split-screen tab switcher
   const [mobileTab, setMobileTab] = useState<'source' | 'review'>('review');
 
   // Evidence-anchor spotlight state
   const [activeClauseIds, setActiveClauseIds] = useState<number[]>([]);
-  const [activeHighlightTone, setActiveHighlightTone] = useState<HighlightTone>('neutral');
+  const [activeHighlightTone, setActiveHighlightTone] =
+    useState<HighlightTone>('neutral');
   const [highlightNonce, setHighlightNonce] = useState(0);
 
   // Lossless per-item HITL triage Undo stack
   const [triageUndoStack, setTriageUndoStack] = useState<TriageUndoRecord[]>([]);
 
-  // Lightweight notice banner for Stage 6 placeholders
+  // Stage 6: Audit Inspector Modal + Toast feedback
+  const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
 
   const showTemporaryNotice = (message: string) => {
     setNoticeMessage(message);
     window.setTimeout(() => {
       setNoticeMessage((current) => (current === message ? null : current));
-    }, 3500);
+    }, 3000);
   };
+
+  // --- Stage 6: Hydrate from localStorage on mount ---
+  useEffect(() => {
+    try {
+      const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
+      if (stored) {
+        const parsed = JSON.parse(stored) as Partial<PersistedWorkspaceState>;
+        if (parsed.version === 1) {
+          if (typeof parsed.rawInput === 'string') setRawInput(parsed.rawInput);
+          if (parsed.presetId) setPresetId(parsed.presetId);
+          if (parsed.result) setResult(parsed.result);
+          if (Array.isArray(parsed.triageUndoStack)) {
+            setTriageUndoStack(parsed.triageUndoStack);
+          }
+          if (typeof parsed.isComposerCollapsed === 'boolean') {
+            setIsComposerCollapsed(parsed.isComposerCollapsed);
+          }
+        }
+      }
+    } catch {
+      // Ignore malformed storage data
+    } finally {
+      setHasHydratedStorage(true);
+    }
+  }, []);
+
+  // --- Stage 6: Auto-save workspace state to localStorage ---
+  useEffect(() => {
+    if (!hasHydratedStorage) return;
+
+    try {
+      if (!result && rawInput.trim().length === 0) {
+        window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
+        return;
+      }
+
+      const payload: PersistedWorkspaceState = {
+        version: 1,
+        rawInput,
+        presetId,
+        result,
+        triageUndoStack,
+        isComposerCollapsed,
+        savedAt: new Date().toISOString(),
+      };
+      window.localStorage.setItem(
+        WORKSPACE_STORAGE_KEY,
+        JSON.stringify(payload)
+      );
+    } catch {
+      // Ignore quota / privacy mode storage errors
+    }
+  }, [
+    hasHydratedStorage,
+    rawInput,
+    presetId,
+    result,
+    triageUndoStack,
+    isComposerCollapsed,
+  ]);
 
   const handleAnalyze = async () => {
     const trimmed = rawInput.trim();
     if (!trimmed) {
-      setErrorMessage('Please paste a client request or choose one of the sample briefs first.');
+      setErrorMessage(
+        'Please paste a client request or choose one of the sample briefs first.'
+      );
       return;
     }
 
@@ -111,14 +198,48 @@ export default function HomePage() {
     }
   };
 
-  const handleNewBrief = () => {
+  const handleClearLocalData = () => {
+    try {
+      window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
+    } catch {
+      // Ignore storage errors
+    }
     setResult(null);
     setRawInput('');
     setErrorMessage(null);
     setIsComposerCollapsed(false);
     setActiveClauseIds([]);
     setTriageUndoStack([]);
+    setIsAuditModalOpen(false);
     setMobileTab('review');
+    showTemporaryNotice('Local draft cleared from this browser.');
+  };
+
+  const handleCopyExport = async (format: CopyExportFormat): Promise<boolean> => {
+    if (!result) return false;
+
+    let text = '';
+    let label = '';
+
+    if (format === 'markdown') {
+      text = formatBriefAsMarkdown(result);
+      label = 'Markdown brief copied to clipboard.';
+    } else if (format === 'plaintext') {
+      text = formatBriefAsPlainText(result);
+      label = 'Plain-text brief copied to clipboard.';
+    } else if (format === 'whatsapp') {
+      text = formatQuestionsForWhatsApp(result.questions, result.presetId);
+      label = 'WhatsApp client questions copied to clipboard.';
+    } else {
+      text = formatQuestionsForEmail(result.questions, result.presetId);
+      label = 'Email client questions copied to clipboard.';
+    }
+
+    const ok = await copyToClipboard(text);
+    if (ok) {
+      showTemporaryNotice(label);
+    }
+    return ok;
   };
 
   const handleSpotlightClauses = (clauseIds: number[], tone: HighlightTone) => {
@@ -144,24 +265,30 @@ export default function HomePage() {
     setHighlightNonce((n) => n + 1);
   };
 
-  // --- Stage 5: HITL Triage Mutations + Live Clarity Recalculation ---
+  // --- HITL Triage Mutations + Live Clarity Recalculation ---
 
-  const handleTriageDecision = (reqId: string, decision: 'confirmed' | 'ask_client') => {
+  const handleTriageDecision = (
+    reqId: string,
+    decision: 'confirmed' | 'ask_client'
+  ) => {
     if (!result) return;
 
     const targetReq = result.requirements.find((r) => r.id === reqId);
     if (!targetReq) return;
 
-    const nextRequirements: ExtractedRequirement[] = result.requirements.map((req) => {
-      if (req.id !== reqId) return req;
-      return {
-        ...req,
-        status: decision === 'confirmed' ? 'Confirmed' : 'Unclear',
-        triage_decision: decision,
-      };
-    });
+    const nextRequirements: ExtractedRequirement[] = result.requirements.map(
+      (req) => {
+        if (req.id !== reqId) return req;
+        return {
+          ...req,
+          status: decision === 'confirmed' ? 'Confirmed' : 'Unclear',
+          triage_decision: decision,
+        };
+      }
+    );
 
-    const previousDeliverableStates: TriageUndoRecord['previousDeliverableStates'] = [];
+    const previousDeliverableStates: TriageUndoRecord['previousDeliverableStates'] =
+      [];
     let addedDeliverableId: string | undefined;
     let nextDeliverables: DeliverableItem[] = result.deliverables;
 
@@ -207,7 +334,9 @@ export default function HomePage() {
     let nextQuestions: ClientQuestion[] = result.questions;
 
     if (decision === 'ask_client') {
-      const alreadyExists = result.questions.some((q) => q.fromTriageId === reqId);
+      const alreadyExists = result.questions.some(
+        (q) => q.fromTriageId === reqId
+      );
       if (!alreadyExists) {
         addedQuestionId = `q-triage-${reqId}`;
         const cleanStatement = targetReq.statement.replace(/\.$/, '');
@@ -297,7 +426,7 @@ export default function HomePage() {
     setTriageUndoStack((prev) => prev.filter((item) => item.reqId !== reqId));
   };
 
-  // --- Stage 5: Missing Decisions Inline Resolution + Live Clarity Recalculation ---
+  // --- Missing Decisions Inline Resolution + Live Clarity Recalculation ---
 
   const handleUpdateMissingDecision = (
     decisionId: string,
@@ -325,7 +454,7 @@ export default function HomePage() {
     });
   };
 
-  // --- Stage 5: Deliverables Checklist Mutations ---
+  // --- Deliverables Checklist Mutations ---
 
   const handleToggleDeliverableComplete = (id: string) => {
     if (!result) return;
@@ -382,6 +511,55 @@ export default function HomePage() {
     });
   };
 
+  // --- Stage 6: Client Questions Mutations ---
+
+  const handleUpdateQuestion = (
+    id: string,
+    updates: { question: string; priority: QuestionPriority }
+  ) => {
+    if (!result) return;
+    setResult({
+      ...result,
+      questions: result.questions.map((q) =>
+        q.id === id ? { ...q, ...updates } : q
+      ),
+    });
+  };
+
+  const handleDeleteQuestion = (id: string) => {
+    if (!result) return;
+    setResult({
+      ...result,
+      questions: result.questions.filter((q) => q.id !== id),
+    });
+  };
+
+  const handleAddQuestion = (item: {
+    question: string;
+    priority: QuestionPriority;
+  }) => {
+    if (!result) return;
+    const categoryLabel =
+      item.priority === 'P1'
+        ? 'Scope & Deadline'
+        : item.priority === 'P2'
+          ? 'Content & Ownership'
+          : 'Design & Polish';
+
+    const customQuestion: ClientQuestion = {
+      id: `q-custom-${Date.now()}`,
+      priority: item.priority,
+      categoryLabel,
+      question: item.question,
+      sourceRef: 'Custom question',
+    };
+
+    setResult({
+      ...result,
+      questions: [...result.questions, customQuestion],
+    });
+  };
+
   // Derived counts
   const confirmedCount = result
     ? result.requirements.filter((r) => r.status === 'Confirmed').length
@@ -396,15 +574,7 @@ export default function HomePage() {
     ? result.missingDecisions.filter((m) => !m.isResolved).length
     : 0;
 
-  const p1QuestionCount = result
-    ? result.questions.filter((q) => q.priority === 'P1').length
-    : 0;
-  const p2QuestionCount = result
-    ? result.questions.filter((q) => q.priority === 'P2').length
-    : 0;
-  const p3QuestionCount = result
-    ? result.questions.filter((q) => q.priority === 'P3').length
-    : 0;
+  const hasLocalData = Boolean(result) || rawInput.trim().length > 0;
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 dark:bg-slate-950">
@@ -413,18 +583,15 @@ export default function HomePage() {
         onPresetChange={setPresetId}
         clarity={result ? result.clarity : null}
         hasResult={Boolean(result)}
+        hasLocalData={hasLocalData}
         isAnalyzing={isAnalyzing}
-        onNewBrief={handleNewBrief}
-        onOpenAudit={() =>
-          showTemporaryNotice('Verification Trace Inspector modal will be wired in Stage 6.')
-        }
-        onCopyBrief={() =>
-          showTemporaryNotice('Copy Brief & Client Message exporters will be wired in Stage 6.')
-        }
+        onClearLocalData={handleClearLocalData}
+        onOpenAudit={() => setIsAuditModalOpen(true)}
+        onCopyExport={handleCopyExport}
       />
 
       <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 px-4 py-5 sm:px-6">
-        {/* Stage 6 Placeholder Toast */}
+        {/* Feedback Toast */}
         {noticeMessage && (
           <div
             role="status"
@@ -450,28 +617,29 @@ export default function HomePage() {
         />
 
         {/* Honest Mode / Warning Banner */}
-        {result && (result.meta.mode === 'offline_fallback' || result.meta.warning) && (
-          <div
-            role="status"
-            className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
-          >
-            <AlertTriangle
-              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400"
-              aria-hidden="true"
-            />
-            <div>
-              <p className="font-semibold">
-                {result.meta.mode === 'offline_fallback'
-                  ? 'Offline Guardrail Mode Active'
-                  : 'Analysis Notice'}
-              </p>
-              <p className="mt-0.5 text-amber-900/90 dark:text-amber-200/90">
-                {result.meta.warning ||
-                  'Live AI was unavailable, so BriefReady ran deterministic clause indexing and 5-Pillar Guardrail checks locally.'}
-              </p>
+        {result &&
+          (result.meta.mode === 'offline_fallback' || result.meta.warning) && (
+            <div
+              role="status"
+              className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
+            >
+              <AlertTriangle
+                className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400"
+                aria-hidden="true"
+              />
+              <div>
+                <p className="font-semibold">
+                  {result.meta.mode === 'offline_fallback'
+                    ? 'Offline Guardrail Mode Active'
+                    : 'Analysis Notice'}
+                </p>
+                <p className="mt-0.5 text-amber-900/90 dark:text-amber-200/90">
+                  {result.meta.warning ||
+                    'Live AI was unavailable, so BriefReady ran deterministic clause indexing and 5-Pillar Guardrail checks locally.'}
+                </p>
+              </div>
             </div>
-          </div>
-        )}
+          )}
 
         {/* Split-Screen Workspace when Result Exists */}
         {result ? (
@@ -537,7 +705,7 @@ export default function HomePage() {
                   mobileTab === 'review' ? 'block' : 'hidden lg:block'
                 }`}
               >
-                {/* Run Metadata Strip */}
+                {/* Run Metadata Strip with Quick Audit Trace Trigger */}
                 <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs shadow-xs dark:border-slate-800 dark:bg-slate-900">
                   <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
                     <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 font-mono font-semibold text-slate-800 dark:bg-slate-800 dark:text-slate-200">
@@ -546,11 +714,22 @@ export default function HomePage() {
                     <span className="font-mono text-slate-500 dark:text-slate-400">
                       {result.meta.modelUsed}
                     </span>
+                    <span className="inline-flex items-center gap-1 font-mono text-slate-500 dark:text-slate-400">
+                      <Clock className="h-3.5 w-3.5" aria-hidden="true" />
+                      {(result.meta.latencyMs / 1000).toFixed(1)}s
+                    </span>
                   </div>
-                  <div className="inline-flex items-center gap-1.5 font-mono text-slate-500 dark:text-slate-400">
-                    <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>{(result.meta.latencyMs / 1000).toFixed(1)}s</span>
-                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => setIsAuditModalOpen(true)}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 transition hover:bg-blue-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-900/60"
+                  >
+                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>
+                      Inspect Audit Trace ({result.auditLog.length} checks)
+                    </span>
+                  </button>
                 </div>
 
                 {/* Live Metric Summary Cards (Color + Icon + Text) */}
@@ -596,7 +775,7 @@ export default function HomePage() {
                   </div>
                 </div>
 
-                {/* Stage 5.1: HITL Triage Top Bar */}
+                {/* HITL Triage Top Bar */}
                 <HitleTriageBar
                   pendingItems={pendingTriageItems}
                   historyItems={triageUndoStack.map((item) => ({
@@ -605,13 +784,17 @@ export default function HomePage() {
                     statement: item.statement,
                   }))}
                   activeClauseIds={activeClauseIds}
-                  onConfirmItem={(reqId) => handleTriageDecision(reqId, 'confirmed')}
-                  onAskClientItem={(reqId) => handleTriageDecision(reqId, 'ask_client')}
+                  onConfirmItem={(reqId) =>
+                    handleTriageDecision(reqId, 'confirmed')
+                  }
+                  onAskClientItem={(reqId) =>
+                    handleTriageDecision(reqId, 'ask_client')
+                  }
                   onUndoItem={handleUndoTriage}
                   onSpotlightClauses={handleSpotlightClauses}
                 />
 
-                {/* Stage 5.2: Confirmed, Unclear & Inline-Editable Missing Decisions */}
+                {/* Confirmed, Unclear & Inline-Editable Missing Decisions */}
                 <BucketSection
                   requirements={result.requirements}
                   missingDecisions={result.missingDecisions}
@@ -620,7 +803,7 @@ export default function HomePage() {
                   onUpdateMissingDecision={handleUpdateMissingDecision}
                 />
 
-                {/* Stage 5.3: Editable Deliverables Checklist */}
+                {/* Editable Deliverables Checklist */}
                 <DeliverablesChecklist
                   deliverables={result.deliverables}
                   activeClauseIds={activeClauseIds}
@@ -631,34 +814,15 @@ export default function HomePage() {
                   onDeleteDeliverable={handleDeleteDeliverable}
                 />
 
-                {/* Stage 6 Slot Preview (shows live P1/P2/P3 question count updating from HITL) */}
-                <div className="rounded-xl border border-dashed border-slate-300 bg-white/80 p-4 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300">
-                  <div className="flex flex-wrap items-center justify-between gap-2">
-                    <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
-                      <MessageSquareText
-                        className="h-4 w-4 text-blue-600 dark:text-blue-400"
-                        aria-hidden="true"
-                      />
-                      <span>Client Questions Ready ({result.questions.length})</span>
-                    </div>
-                    <div className="flex items-center gap-1.5 font-mono text-[11px]">
-                      <span className="rounded bg-rose-50 px-1.5 py-0.5 font-semibold text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
-                        P1: {p1QuestionCount}
-                      </span>
-                      <span className="rounded bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
-                        P2: {p2QuestionCount}
-                      </span>
-                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-                        P3: {p3QuestionCount}
-                      </span>
-                    </div>
-                  </div>
-                  <p className="mt-1.5 text-slate-500 dark:text-slate-400">
-                    <strong>Next (Stage 6):</strong> Copy-ready WhatsApp/Email Client Questions,
-                    Markdown/Plain-Text Brief Exporter, Audit Inspector Modal, and full{' '}
-                    <code>localStorage</code> auto-save mount here.
-                  </p>
-                </div>
+                {/* Stage 6: Copy-Ready Client Questions (P1/P2/P3 + WhatsApp/Email) */}
+                <ClientQuestions
+                  questions={result.questions}
+                  presetId={result.presetId}
+                  onUpdateQuestion={handleUpdateQuestion}
+                  onDeleteQuestion={handleDeleteQuestion}
+                  onAddQuestion={handleAddQuestion}
+                  onSpotlightClauses={handleSpotlightClauses}
+                />
               </section>
             </div>
           </div>
@@ -673,19 +837,27 @@ export default function HomePage() {
                 Ready for Evidence-Anchored Scoping
               </h3>
               <p className="mx-auto mt-1 max-w-lg text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Pick one of the 3 sample briefs above or paste a client message to see the
-                split-screen workspace: verbatim indexed clauses on the left, audited requirements
-                and guardrail gaps on the right.
+                Pick one of the 3 sample briefs above or paste a client message to
+                see the split-screen workspace: verbatim indexed clauses on the
+                left, audited requirements, guardrail gaps, and copy-ready client
+                questions on the right.
               </p>
             </section>
           )
         )}
       </main>
 
+      {/* Stage 6: Three-Layer Verification Trace Modal */}
+      <AuditInspectorModal
+        isOpen={isAuditModalOpen}
+        result={result}
+        onClose={() => setIsAuditModalOpen(false)}
+      />
+
       {/* Subtle Non-Intrusive Footer */}
       <footer className="mt-auto border-t border-slate-200 bg-white px-4 py-3 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-        Zero server storage (draft auto-saved locally) • BriefReady is a scoping aid, not legal
-        counsel.
+        Zero server storage (draft auto-saved locally) • BriefReady is a scoping
+        aid, not legal counsel.
       </footer>
     </div>
   );

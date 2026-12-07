@@ -1,0 +1,164 @@
+export type PresetId = 'general' | 'marketing_site' | 'web_app_mvp' | 'ecommerce';
+
+export type RequirementCategory =
+  | 'Deliverable'
+  | 'Feature'
+  | 'Constraint'
+  | 'Timeline'
+  | 'Responsibility';
+
+export type RequirementStatus = 'Confirmed' | 'Unclear' | 'Needs_User_Call';
+
+export type QuestionPriority = 'P1' | 'P2' | 'P3';
+
+export type VagueTermCategory =
+  | 'subjective_design'
+  | 'vague_urgency'
+  | 'ambiguous_scope'
+  | 'conditional';
+
+export interface IndexedClause {
+  /** Sequential 1-based clause index: 1, 2, 3... rendered as [C1], [C2]... */
+  id: number;
+  /** Exact unmodified substring sliced from rawInput */
+  text: string;
+  /** Exact start character index in rawInput */
+  startOffset: number;
+  /** Exact end character index in rawInput */
+  endOffset: number;
+}
+
+export interface VagueTermHit {
+  term: string;
+  clauseId: number;
+  startOffset: number;
+  endOffset: number;
+  category: VagueTermCategory;
+  riskHint: string;
+}
+
+export interface ExtractedRequirement {
+  id: string;
+  category: RequirementCategory;
+  /** Optional preset pillar key this item satisfies (e.g., 'pages_scope', 'deadline') */
+  pillarKey?: string;
+  status: RequirementStatus;
+  /** Concise, strictly non-extrapolated summary */
+  statement: string;
+  /** Integer pointers ONLY — never free-typed LLM quote strings */
+  clause_ids: number[];
+  /** Deterministically reconstructed verbatim substrings from clauses[id].text */
+  quotes: string[];
+  /** Mandatory risk explanation when status is 'Unclear' or 'Needs_User_Call' */
+  risk_note?: string;
+  /** Verified by Pass 2 Adversarial Auditor */
+  assumption_audit_passed: boolean;
+  /** HITL user triage state for borderline items */
+  triage_decision?: 'pending' | 'confirmed' | 'ask_client';
+}
+
+export interface MissingDecision {
+  id: string;
+  pillarKey: string;
+  label: string;
+  /** Defaults to 'To be confirmed'; editable inline by the user */
+  value: string;
+  isResolved: boolean;
+  reason: string;
+  priority: QuestionPriority;
+}
+
+export interface DeliverableItem {
+  id: string;
+  title: string;
+  status: 'Confirmed' | 'To be confirmed';
+  completed: boolean;
+  clause_ids: number[];
+  note?: string;
+}
+
+export interface ClientQuestion {
+  id: string;
+  priority: QuestionPriority;
+  categoryLabel: string;
+  question: string;
+  /** Trace reference like "[C4]" or "Missing: Deadline" */
+  sourceRef?: string;
+  /** Linked requirement ID if added dynamically via HITL "Ask Client" */
+  fromTriageId?: string;
+}
+
+export interface AdversarialAuditAction {
+  originalStatement: string;
+  action: 'kept' | 'demoted_to_unclear' | 'demoted_to_triage' | 'stripped';
+  reason: string;
+  clause_ids: number[];
+}
+
+export interface ClarityScoreBreakdown {
+  /** 0 to 100 deterministic clarity score */
+  score: number;
+  riskLevel: 'Low Risk' | 'Moderate Risk' | 'High Scope Creep Risk';
+  confirmedPillars: number;
+  totalPillars: number;
+  unclearCount: number;
+  missingBlockers: number;
+  pendingTriageCount: number;
+}
+
+export interface AnalysisMeta {
+  mode: 'live_ai' | 'offline_fallback' | 'mock';
+  modelUsed: string;
+  latencyMs: number;
+  pass1Count: number;
+  pass2StrippedOrDemoted: number;
+  warning?: string;
+  analyzedAt: string;
+}
+
+export interface BriefAnalysisResult {
+  rawInput: string;
+  presetId: PresetId;
+  clauses: IndexedClause[];
+  vagueHits: VagueTermHit[];
+  requirements: ExtractedRequirement[];
+  missingDecisions: MissingDecision[];
+  deliverables: DeliverableItem[];
+  questions: ClientQuestion[];
+  auditLog: AdversarialAuditAction[];
+  clarity: ClarityScoreBreakdown;
+  meta: AnalysisMeta;
+}
+
+export interface AnalyzeRequestPayload {
+  rawInput: string;
+  presetId: PresetId;
+}
+
+export interface PresetPillarRule {
+  key: string;
+  label: string;
+  description: string;
+  priority: QuestionPriority;
+  categoryLabel: string;
+  defaultQuestion: string;
+  /** Deterministic keyword cues used by offline fallback & guardrail checks */
+  detectionKeywords: string[];
+}
+
+export interface ProjectPreset {
+  id: PresetId;
+  name: string;
+  shortLabel: string;
+  description: string;
+  pillars: PresetPillarRule[];
+}
+
+export interface SampleBrief {
+  id: string;
+  title: string;
+  badge: string;
+  presetId: PresetId;
+  description: string;
+  rawText: string;
+}

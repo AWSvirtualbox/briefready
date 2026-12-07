@@ -9,12 +9,36 @@ import {
   FileSearch,
   HelpCircle,
   Info,
-  Layers,
+  MessageSquareText,
 } from 'lucide-react';
+import BucketSection from '@/components/BucketSection';
+import DeliverablesChecklist from '@/components/DeliverablesChecklist';
 import Header from '@/components/Header';
+import HitleTriageBar from '@/components/HitleTriageBar';
 import InputComposer from '@/components/InputComposer';
 import SourcePane, { type HighlightTone } from '@/components/SourcePane';
-import type { BriefAnalysisResult, PresetId, RequirementStatus } from '@/lib/types';
+import { calculateClarityScore } from '@/lib/guardrail';
+import type {
+  BriefAnalysisResult,
+  ClientQuestion,
+  DeliverableItem,
+  ExtractedRequirement,
+  PresetId,
+} from '@/lib/types';
+
+interface TriageUndoRecord {
+  reqId: string;
+  decision: 'confirmed' | 'ask_client';
+  statement: string;
+  originalRequirement: ExtractedRequirement;
+  previousDeliverableStates: Array<{
+    id: string;
+    status: DeliverableItem['status'];
+    note?: string;
+  }>;
+  addedDeliverableId?: string;
+  addedQuestionId?: string;
+}
 
 export default function HomePage() {
   const [rawInput, setRawInput] = useState('');
@@ -31,6 +55,9 @@ export default function HomePage() {
   const [activeClauseIds, setActiveClauseIds] = useState<number[]>([]);
   const [activeHighlightTone, setActiveHighlightTone] = useState<HighlightTone>('neutral');
   const [highlightNonce, setHighlightNonce] = useState(0);
+
+  // Lossless per-item HITL triage Undo stack
+  const [triageUndoStack, setTriageUndoStack] = useState<TriageUndoRecord[]>([]);
 
   // Lightweight notice banner for Stage 6 placeholders
   const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
@@ -72,6 +99,7 @@ export default function HomePage() {
       }
 
       setResult(data as BriefAnalysisResult);
+      setTriageUndoStack([]);
       setIsComposerCollapsed(true);
       setMobileTab('review');
     } catch {
@@ -89,6 +117,7 @@ export default function HomePage() {
     setErrorMessage(null);
     setIsComposerCollapsed(false);
     setActiveClauseIds([]);
+    setTriageUndoStack([]);
     setMobileTab('review');
   };
 
@@ -98,7 +127,6 @@ export default function HomePage() {
     setActiveHighlightTone(tone);
     setHighlightNonce((n) => n + 1);
 
-    // On mobile screens, switch to Original Request so user sees the spotlight immediately
     if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       setMobileTab('source');
     }
@@ -116,41 +144,267 @@ export default function HomePage() {
     setHighlightNonce((n) => n + 1);
   };
 
-  const renderStatusBadge = (status: RequirementStatus) => {
-    if (status === 'Confirmed') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[11px] font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
-          <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-          Confirmed
-        </span>
+  // --- Stage 5: HITL Triage Mutations + Live Clarity Recalculation ---
+
+  const handleTriageDecision = (reqId: string, decision: 'confirmed' | 'ask_client') => {
+    if (!result) return;
+
+    const targetReq = result.requirements.find((r) => r.id === reqId);
+    if (!targetReq) return;
+
+    const nextRequirements: ExtractedRequirement[] = result.requirements.map((req) => {
+      if (req.id !== reqId) return req;
+      return {
+        ...req,
+        status: decision === 'confirmed' ? 'Confirmed' : 'Unclear',
+        triage_decision: decision,
+      };
+    });
+
+    const previousDeliverableStates: TriageUndoRecord['previousDeliverableStates'] = [];
+    let addedDeliverableId: string | undefined;
+    let nextDeliverables: DeliverableItem[] = result.deliverables;
+
+    if (decision === 'confirmed') {
+      const matchingPendingDeliverables = result.deliverables.filter(
+        (d) =>
+          d.status === 'To be confirmed' &&
+          d.clause_ids.some((cid) => targetReq.clause_ids.includes(cid))
       );
+
+      if (matchingPendingDeliverables.length > 0) {
+        const matchIds = new Set(matchingPendingDeliverables.map((d) => d.id));
+        nextDeliverables = result.deliverables.map((d) => {
+          if (!matchIds.has(d.id)) return d;
+          previousDeliverableStates.push({
+            id: d.id,
+            status: d.status,
+            note: d.note,
+          });
+          return {
+            ...d,
+            status: 'Confirmed',
+            note: 'Confirmed in scope via HITL triage.',
+          };
+        });
+      } else {
+        addedDeliverableId = `deliv-triage-${targetReq.id}`;
+        nextDeliverables = [
+          ...result.deliverables,
+          {
+            id: addedDeliverableId,
+            title: targetReq.statement,
+            status: 'Confirmed',
+            completed: false,
+            clause_ids: [...targetReq.clause_ids],
+            note: 'Added from HITL triage confirmation.',
+          },
+        ];
+      }
     }
-    if (status === 'Unclear') {
-      return (
-        <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[11px] font-semibold text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-300">
-          <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-          Unclear
-        </span>
-      );
+
+    let addedQuestionId: string | undefined;
+    let nextQuestions: ClientQuestion[] = result.questions;
+
+    if (decision === 'ask_client') {
+      const alreadyExists = result.questions.some((q) => q.fromTriageId === reqId);
+      if (!alreadyExists) {
+        addedQuestionId = `q-triage-${reqId}`;
+        const cleanStatement = targetReq.statement.replace(/\.$/, '');
+        const newQuestion: ClientQuestion = {
+          id: addedQuestionId,
+          priority: 'P1',
+          categoryLabel: 'Scope & Deadline',
+          question: `Please clarify scope for "${cleanStatement}" — should this be included in Phase 1 or deferred to a later phase?`,
+          sourceRef: targetReq.clause_ids.map((cid) => `[C${cid}]`).join(', '),
+          fromTriageId: reqId,
+        };
+        nextQuestions = [newQuestion, ...result.questions];
+      }
     }
-    return (
-      <span className="inline-flex items-center gap-1 rounded-full border border-purple-200 bg-purple-50 px-2 py-0.5 text-[11px] font-semibold text-purple-900 dark:border-purple-800/70 dark:bg-purple-950/60 dark:text-purple-300">
-        <HelpCircle className="h-3 w-3" aria-hidden="true" />
-        Needs Your Call
-      </span>
+
+    const nextClarity = calculateClarityScore(
+      nextRequirements,
+      result.missingDecisions,
+      result.presetId
     );
+
+    setResult({
+      ...result,
+      requirements: nextRequirements,
+      deliverables: nextDeliverables,
+      questions: nextQuestions,
+      clarity: nextClarity,
+    });
+
+    setTriageUndoStack((prev) => [
+      {
+        reqId,
+        decision,
+        statement: targetReq.statement,
+        originalRequirement: targetReq,
+        previousDeliverableStates,
+        addedDeliverableId,
+        addedQuestionId,
+      },
+      ...prev.filter((item) => item.reqId !== reqId),
+    ]);
   };
 
+  const handleUndoTriage = (reqId: string) => {
+    if (!result) return;
+    const record = triageUndoStack.find((item) => item.reqId === reqId);
+    if (!record) return;
+
+    const nextRequirements = result.requirements.map((req) =>
+      req.id === reqId ? record.originalRequirement : req
+    );
+
+    const prevDeliverableMap = new Map(
+      record.previousDeliverableStates.map((d) => [d.id, d])
+    );
+
+    const nextDeliverables = result.deliverables
+      .filter((d) => d.id !== record.addedDeliverableId)
+      .map((d) => {
+        const snapshot = prevDeliverableMap.get(d.id);
+        if (!snapshot) return d;
+        return {
+          ...d,
+          status: snapshot.status,
+          note: snapshot.note,
+        };
+      });
+
+    const nextQuestions = result.questions.filter(
+      (q) => q.id !== record.addedQuestionId && q.fromTriageId !== reqId
+    );
+
+    const nextClarity = calculateClarityScore(
+      nextRequirements,
+      result.missingDecisions,
+      result.presetId
+    );
+
+    setResult({
+      ...result,
+      requirements: nextRequirements,
+      deliverables: nextDeliverables,
+      questions: nextQuestions,
+      clarity: nextClarity,
+    });
+
+    setTriageUndoStack((prev) => prev.filter((item) => item.reqId !== reqId));
+  };
+
+  // --- Stage 5: Missing Decisions Inline Resolution + Live Clarity Recalculation ---
+
+  const handleUpdateMissingDecision = (
+    decisionId: string,
+    nextValue: string,
+    isResolved: boolean
+  ) => {
+    if (!result) return;
+
+    const nextMissingDecisions = result.missingDecisions.map((decision) =>
+      decision.id === decisionId
+        ? { ...decision, value: nextValue, isResolved }
+        : decision
+    );
+
+    const nextClarity = calculateClarityScore(
+      result.requirements,
+      nextMissingDecisions,
+      result.presetId
+    );
+
+    setResult({
+      ...result,
+      missingDecisions: nextMissingDecisions,
+      clarity: nextClarity,
+    });
+  };
+
+  // --- Stage 5: Deliverables Checklist Mutations ---
+
+  const handleToggleDeliverableComplete = (id: string) => {
+    if (!result) return;
+    setResult({
+      ...result,
+      deliverables: result.deliverables.map((d) =>
+        d.id === id ? { ...d, completed: !d.completed } : d
+      ),
+    });
+  };
+
+  const handleUpdateDeliverable = (
+    id: string,
+    updates: {
+      title: string;
+      status: DeliverableItem['status'];
+      note?: string;
+    }
+  ) => {
+    if (!result) return;
+    setResult({
+      ...result,
+      deliverables: result.deliverables.map((d) =>
+        d.id === id ? { ...d, ...updates } : d
+      ),
+    });
+  };
+
+  const handleAddDeliverable = (item: {
+    title: string;
+    status: DeliverableItem['status'];
+    note?: string;
+  }) => {
+    if (!result) return;
+    const customDeliverable: DeliverableItem = {
+      id: `deliv-custom-${Date.now()}`,
+      title: item.title,
+      status: item.status,
+      completed: false,
+      clause_ids: [],
+      note: item.note,
+    };
+    setResult({
+      ...result,
+      deliverables: [...result.deliverables, customDeliverable],
+    });
+  };
+
+  const handleDeleteDeliverable = (id: string) => {
+    if (!result) return;
+    setResult({
+      ...result,
+      deliverables: result.deliverables.filter((d) => d.id !== id),
+    });
+  };
+
+  // Derived counts
   const confirmedCount = result
     ? result.requirements.filter((r) => r.status === 'Confirmed').length
     : 0;
   const unclearCount = result
     ? result.requirements.filter((r) => r.status === 'Unclear').length
     : 0;
-  const triageCount = result
-    ? result.requirements.filter((r) => r.status === 'Needs_User_Call').length
+  const pendingTriageItems = result
+    ? result.requirements.filter((r) => r.status === 'Needs_User_Call')
+    : [];
+  const unresolvedMissingCount = result
+    ? result.missingDecisions.filter((m) => !m.isResolved).length
     : 0;
-  const missingCount = result ? result.missingDecisions.length : 0;
+
+  const p1QuestionCount = result
+    ? result.questions.filter((q) => q.priority === 'P1').length
+    : 0;
+  const p2QuestionCount = result
+    ? result.questions.filter((q) => q.priority === 'P2').length
+    : 0;
+  const p3QuestionCount = result
+    ? result.questions.filter((q) => q.priority === 'P3').length
+    : 0;
 
   return (
     <div className="flex min-h-screen flex-col bg-slate-50 dark:bg-slate-950">
@@ -201,7 +455,10 @@ export default function HomePage() {
             role="status"
             className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
           >
-            <AlertTriangle className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400" aria-hidden="true" />
+            <AlertTriangle
+              className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400"
+              aria-hidden="true"
+            />
             <div>
               <p className="font-semibold">
                 {result.meta.mode === 'offline_fallback'
@@ -273,7 +530,7 @@ export default function HomePage() {
                 />
               </div>
 
-              {/* Right Pane: Structured Brief Review (7 cols) — Stage 4 Shell + Interactive Anchor Test */}
+              {/* Right Pane: Interactive Brief Review (7 cols) */}
               <section
                 aria-label="Brief review workspace"
                 className={`space-y-4 lg:col-span-7 ${
@@ -296,7 +553,7 @@ export default function HomePage() {
                   </div>
                 </div>
 
-                {/* High-Level Metric Summary (Color + Icon + Text) */}
+                {/* Live Metric Summary Cards (Color + Icon + Text) */}
                 <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
                   <div className="rounded-xl border border-emerald-200 bg-white p-3 dark:border-emerald-900/60 dark:bg-slate-900">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
@@ -324,102 +581,83 @@ export default function HomePage() {
                       <span>Needs Call</span>
                     </div>
                     <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                      {triageCount}
+                      {pendingTriageItems.length}
                     </p>
                   </div>
 
                   <div className="rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900/60 dark:bg-slate-900">
                     <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-400">
                       <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Missing</span>
+                      <span>Unresolved</span>
                     </div>
                     <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                      {missingCount}
+                      {unresolvedMissingCount}
                     </p>
                   </div>
                 </div>
 
-                {/* Stage 4 Interactive Evidence-Anchor Preview (Replaced by Stage 5 Buckets & Triage) */}
-                <div className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-slate-100 pb-3 dark:border-slate-800">
-                    <div className="flex items-center gap-2">
-                      <Layers className="h-4 w-4 text-blue-600 dark:text-blue-400" aria-hidden="true" />
-                      <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-                        Evidence-Anchored Requirements (Stage 4 Split-Screen Check)
-                      </h3>
+                {/* Stage 5.1: HITL Triage Top Bar */}
+                <HitleTriageBar
+                  pendingItems={pendingTriageItems}
+                  historyItems={triageUndoStack.map((item) => ({
+                    reqId: item.reqId,
+                    decision: item.decision,
+                    statement: item.statement,
+                  }))}
+                  activeClauseIds={activeClauseIds}
+                  onConfirmItem={(reqId) => handleTriageDecision(reqId, 'confirmed')}
+                  onAskClientItem={(reqId) => handleTriageDecision(reqId, 'ask_client')}
+                  onUndoItem={handleUndoTriage}
+                  onSpotlightClauses={handleSpotlightClauses}
+                />
+
+                {/* Stage 5.2: Confirmed, Unclear & Inline-Editable Missing Decisions */}
+                <BucketSection
+                  requirements={result.requirements}
+                  missingDecisions={result.missingDecisions}
+                  activeClauseIds={activeClauseIds}
+                  onSpotlightClauses={handleSpotlightClauses}
+                  onUpdateMissingDecision={handleUpdateMissingDecision}
+                />
+
+                {/* Stage 5.3: Editable Deliverables Checklist */}
+                <DeliverablesChecklist
+                  deliverables={result.deliverables}
+                  activeClauseIds={activeClauseIds}
+                  onSpotlightClauses={handleSpotlightClauses}
+                  onToggleComplete={handleToggleDeliverableComplete}
+                  onUpdateDeliverable={handleUpdateDeliverable}
+                  onAddDeliverable={handleAddDeliverable}
+                  onDeleteDeliverable={handleDeleteDeliverable}
+                />
+
+                {/* Stage 6 Slot Preview (shows live P1/P2/P3 question count updating from HITL) */}
+                <div className="rounded-xl border border-dashed border-slate-300 bg-white/80 p-4 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-900/60 dark:text-slate-300">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <div className="flex items-center gap-2 font-semibold text-slate-900 dark:text-slate-100">
+                      <MessageSquareText
+                        className="h-4 w-4 text-blue-600 dark:text-blue-400"
+                        aria-hidden="true"
+                      />
+                      <span>Client Questions Ready ({result.questions.length})</span>
                     </div>
-                    <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                      Click any card or [C#] pill to spotlight left pane
-                    </span>
+                    <div className="flex items-center gap-1.5 font-mono text-[11px]">
+                      <span className="rounded bg-rose-50 px-1.5 py-0.5 font-semibold text-rose-800 dark:bg-rose-950/60 dark:text-rose-300">
+                        P1: {p1QuestionCount}
+                      </span>
+                      <span className="rounded bg-amber-50 px-1.5 py-0.5 font-semibold text-amber-900 dark:bg-amber-950/60 dark:text-amber-300">
+                        P2: {p2QuestionCount}
+                      </span>
+                      <span className="rounded bg-slate-100 px-1.5 py-0.5 font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
+                        P3: {p3QuestionCount}
+                      </span>
+                    </div>
                   </div>
-
-                  <div className="mt-3 space-y-2.5">
-                    {result.requirements.map((req) => {
-                      const isLinkedActive = req.clause_ids.some((id) =>
-                        activeClauseIds.includes(id)
-                      );
-                      return (
-                        <div
-                          key={req.id}
-                          onClick={() => handleSpotlightClauses(req.clause_ids, req.status)}
-                          onKeyDown={(e) => {
-                            if (e.key === 'Enter' || e.key === ' ') {
-                              e.preventDefault();
-                              handleSpotlightClauses(req.clause_ids, req.status);
-                            }
-                          }}
-                          role="button"
-                          tabIndex={0}
-                          className={`cursor-pointer rounded-lg border p-3 transition focus:outline-none focus:ring-2 focus:ring-blue-600/40 ${
-                            isLinkedActive
-                              ? 'border-blue-400 bg-blue-50/40 dark:border-blue-500 dark:bg-blue-950/25'
-                              : 'border-slate-200 bg-slate-50/40 hover:border-slate-300 hover:bg-slate-50 dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-slate-700'
-                          }`}
-                        >
-                          <div className="flex flex-wrap items-center justify-between gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              {renderStatusBadge(req.status)}
-                              <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
-                                {req.category}
-                              </span>
-                            </div>
-                            <div className="flex flex-wrap items-center gap-1">
-                              {req.clause_ids.map((cid) => (
-                                <button
-                                  key={cid}
-                                  type="button"
-                                  onClick={(e) => {
-                                    e.stopPropagation();
-                                    handleSpotlightClauses([cid], req.status);
-                                  }}
-                                  className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] font-semibold text-white transition hover:bg-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:hover:bg-blue-600"
-                                >
-                                  [C{cid}]
-                                </button>
-                              ))}
-                            </div>
-                          </div>
-
-                          <p className="mt-2 text-sm font-medium text-slate-900 dark:text-slate-100">
-                            {req.statement}
-                          </p>
-                          {req.risk_note && (
-                            <p className="mt-1 text-xs text-slate-600 dark:text-slate-400">
-                              {req.risk_note}
-                            </p>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Stage 5 Slot Note */}
-                  <div className="mt-4 rounded-lg border border-dashed border-slate-300 bg-slate-50 px-3.5 py-2.5 text-xs text-slate-600 dark:border-slate-700 dark:bg-slate-800/50 dark:text-slate-300">
-                    <strong>Next (Stage 5):</strong> Full HITL Triage Bar (Confirm / Ask Client +
-                    Undo), grouped Confirmed/Unclear/Missing inline-editable buckets with live
-                    Clarity Score recalculation, and Editable Deliverables Checklist will mount
-                    here.
-                  </div>
+                  <p className="mt-1.5 text-slate-500 dark:text-slate-400">
+                    <strong>Next (Stage 6):</strong> Copy-ready WhatsApp/Email Client Questions,
+                    Markdown/Plain-Text Brief Exporter, Audit Inspector Modal, and full{' '}
+                    <code>localStorage</code> auto-save mount here.
+                  </p>
                 </div>
               </section>
             </div>

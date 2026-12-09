@@ -5,8 +5,7 @@ import { PROJECT_PRESETS } from '@/lib/presets';
 import { MAX_INPUT_CHARS, normalizeInput, scanVagueTerms, tokenizeClauses } from '@/lib/tokenizer';
 import { type PresetId } from '@/lib/types';
 
-//export const runtime = 'nodejs';
-//the only change i did is i comment out this line 8.
+export const maxDuration = 60;
 
 type LiveAnalysisResult = Awaited<ReturnType<typeof runDualPassGeminiAnalysis>>;
 

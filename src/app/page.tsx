@@ -94,29 +94,33 @@ export default function HomePage() {
     }, 3000);
   };
 
-  // --- Stage 6: Hydrate from localStorage on mount ---
+  // --- Stage 6: Hydrate from localStorage on mount (deferred to avoid synchronous setState in effect) ---
   useEffect(() => {
-    try {
-      const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
-      if (stored) {
-        const parsed = JSON.parse(stored) as Partial<PersistedWorkspaceState>;
-        if (parsed.version === 1) {
-          if (typeof parsed.rawInput === 'string') setRawInput(parsed.rawInput);
-          if (parsed.presetId) setPresetId(parsed.presetId);
-          if (parsed.result) setResult(parsed.result);
-          if (Array.isArray(parsed.triageUndoStack)) {
-            setTriageUndoStack(parsed.triageUndoStack);
-          }
-          if (typeof parsed.isComposerCollapsed === 'boolean') {
-            setIsComposerCollapsed(parsed.isComposerCollapsed);
+    const timer = window.setTimeout(() => {
+      try {
+        const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
+        if (stored) {
+          const parsed = JSON.parse(stored) as Partial<PersistedWorkspaceState>;
+          if (parsed.version === 1) {
+            if (typeof parsed.rawInput === 'string') setRawInput(parsed.rawInput);
+            if (parsed.presetId) setPresetId(parsed.presetId);
+            if (parsed.result) setResult(parsed.result);
+            if (Array.isArray(parsed.triageUndoStack)) {
+              setTriageUndoStack(parsed.triageUndoStack);
+            }
+            if (typeof parsed.isComposerCollapsed === 'boolean') {
+              setIsComposerCollapsed(parsed.isComposerCollapsed);
+            }
           }
         }
+      } catch {
+        // Ignore malformed storage data
+      } finally {
+        setHasHydratedStorage(true);
       }
-    } catch {
-      // Ignore malformed storage data
-    } finally {
-      setHasHydratedStorage(true);
-    }
+    }, 0);
+
+    return () => window.clearTimeout(timer);
   }, []);
 
   // --- Stage 6: Auto-save workspace state to localStorage ---

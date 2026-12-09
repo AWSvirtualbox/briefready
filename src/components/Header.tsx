@@ -58,14 +58,20 @@ export default function Header({
   const copyMenuRef = useRef<HTMLDivElement | null>(null);
 
   useEffect(() => {
+    let shouldBeDark = false;
     try {
       const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
-      const shouldBeDark = saved === 'dark';
-      setIsDark(shouldBeDark);
+      shouldBeDark = saved === 'dark';
       document.documentElement.classList.toggle('dark', shouldBeDark);
     } catch {
       // Keep Light Mode default if localStorage is unavailable
     }
+
+    const timer = window.setTimeout(() => {
+      setIsDark(shouldBeDark);
+    }, 0);
+
+    return () => window.clearTimeout(timer);
   }, []);
 
   useEffect(() => {

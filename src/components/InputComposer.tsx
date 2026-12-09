@@ -68,15 +68,12 @@ export default function InputComposer({
   const [elapsedSeconds, setElapsedSeconds] = useState(0);
 
   useEffect(() => {
-    if (!isAnalyzing) {
+    if (!isAnalyzing) return;
+
+    const t0 = window.setTimeout(() => {
       setActiveStepIndex(0);
       setElapsedSeconds(0);
-      return;
-    }
-
-    setActiveStepIndex(0);
-    setElapsedSeconds(0);
-
+    }, 0);
     const t1 = window.setTimeout(() => setActiveStepIndex(1), 1200);
     const t2 = window.setTimeout(() => setActiveStepIndex(2), 6500);
     const t3 = window.setTimeout(() => setActiveStepIndex(3), 14500);
@@ -85,6 +82,7 @@ export default function InputComposer({
     }, 1000);
 
     return () => {
+      window.clearTimeout(t0);
       window.clearTimeout(t1);
       window.clearTimeout(t2);
       window.clearTimeout(t3);
@@ -97,6 +95,12 @@ export default function InputComposer({
   const isNearLimit = charCount >= MAX_INPUT_CHARS * 0.9;
   const activePreset = getPresetById(presetId);
 
+  const handleAnalyzeClick = () => {
+    setActiveStepIndex(0);
+    setElapsedSeconds(0);
+    onAnalyze();
+  };
+
   const handleLoadSample = (samplePresetId: PresetId, rawText: string) => {
     onPresetChange(samplePresetId);
     onRawInputChange(rawText);
@@ -106,7 +110,7 @@ export default function InputComposer({
     if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
       e.preventDefault();
       if (!isAnalyzing && rawInput.trim().length > 0 && !isOverLimit) {
-        onAnalyze();
+        handleAnalyzeClick();
       }
     }
   };
@@ -312,7 +316,7 @@ export default function InputComposer({
 
         <button
           type="button"
-          onClick={onAnalyze}
+          onClick={handleAnalyzeClick}
           disabled={isAnalyzing || rawInput.trim().length === 0 || isOverLimit}
           className="inline-flex items-center gap-2 rounded-lg bg-slate-900 px-5 py-2.5 text-sm font-semibold text-white shadow-xs transition hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:ring-offset-2 disabled:cursor-not-allowed disabled:opacity-50 dark:bg-blue-600 dark:hover:bg-blue-500 dark:focus:ring-offset-slate-900"
         >

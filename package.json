@@ -6,7 +6,11 @@
     "dev": "next dev",
     "build": "next build",
     "start": "next start",
-    "lint": "eslint"
+    "lint": "eslint",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "qa:offline": "tsx tests/adversarial-benchmark.ts --mode=offline",
+    "qa:live": "tsx tests/adversarial-benchmark.ts --mode=live"
   },
   "dependencies": {
     "@google/genai": "^3.7.0",
@@ -23,6 +27,9 @@
     "eslint": "^10",
     "eslint-config-next": "16.5.0",
     "tailwindcss": "4.3.3",
-    "typescript": "^5"
+    "tsx": "^4.19.2",
+    "typescript": "^5",
+    "vite": "^8.4.2",
+    "vitest": "^3.0.5"
   }
 }

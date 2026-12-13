@@ -1,15 +1,9 @@
 'use client';
 
-import { useEffect, useMemo, useRef } from 'react';
-import {
-  AlertTriangle,
-  CheckCircle2,
-  FileText,
-  HelpCircle,
-  X,
-} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { ArrowRight, Pencil, X } from 'lucide-react';
+import { MAX_INPUT_CHARS } from '@/lib/tokenizer';
 import type {
-  ExtractedRequirement,
   IndexedClause,
   RequirementStatus,
   VagueTermHit,
@@ -18,90 +12,98 @@ import type {
 export type HighlightTone = RequirementStatus | 'neutral';
 
 interface SourcePaneProps {
+  rawInput: string;
   clauses: IndexedClause[];
   vagueHits: VagueTermHit[];
-  requirements: ExtractedRequirement[];
   activeClauseIds: number[];
   activeHighlightTone: HighlightTone;
   highlightNonce: number;
+  isAnalyzing: boolean;
   onSelectClause: (clauseId: number) => void;
   onClearSelection: () => void;
+  onReanalyze: (nextRawInput: string) => void;
 }
 
-interface ClauseSummary {
-  confirmed: number;
-  unclear: number;
-  triage: number;
-}
+type DocumentSegment =
+  | { type: 'gap'; text: string; key: string }
+  | { type: 'clause'; clause: IndexedClause; key: string };
 
-function renderClauseTextWithVagueHits(
-  clause: IndexedClause,
-  hits: VagueTermHit[]
-) {
-  if (hits.length === 0) {
-    return clause.text;
+function buildDocumentSegments(
+  sourceText: string,
+  clauses: IndexedClause[]
+): DocumentSegment[] {
+  if (clauses.length === 0) {
+    return sourceText
+      ? [{ type: 'gap', text: sourceText, key: 'raw-fallback' }]
+      : [];
   }
 
-  const validSortedHits = hits
-    .map((hit) => ({
-      hit,
-      relStart: hit.startOffset - clause.startOffset,
-      relEnd: hit.endOffset - clause.startOffset,
-    }))
-    .filter(
-      (item) =>
-        item.relStart >= 0 &&
-        item.relEnd <= clause.text.length &&
-        item.relStart < item.relEnd
-    )
-    .sort((a, b) => a.relStart - b.relStart);
-
-  if (validSortedHits.length === 0) {
-    return clause.text;
-  }
-
-  const nodes: React.ReactNode[] = [];
+  const sorted = [...clauses].sort((a, b) => a.startOffset - b.startOffset);
+  const segments: DocumentSegment[] = [];
   let cursor = 0;
 
-  for (const { hit, relStart, relEnd } of validSortedHits) {
-    if (relStart < cursor) {
-      continue;
+  for (const clause of sorted) {
+    const validOffsets =
+      clause.startOffset >= cursor &&
+      clause.endOffset <= sourceText.length &&
+      clause.startOffset < clause.endOffset;
+
+    if (!validOffsets) {
+      // Fallback safely if offsets don't align with sourceText
+      return sorted.flatMap((c, idx) => {
+        const items: DocumentSegment[] = [];
+        if (idx > 0) {
+          items.push({ type: 'gap', text: ' ', key: `space-${c.id}` });
+        }
+        items.push({ type: 'clause', clause: c, key: `clause-${c.id}` });
+        return items;
+      });
     }
-    if (relStart > cursor) {
-      nodes.push(clause.text.slice(cursor, relStart));
+
+    if (clause.startOffset > cursor) {
+      segments.push({
+        type: 'gap',
+        text: sourceText.slice(cursor, clause.startOffset),
+        key: `gap-${cursor}-${clause.startOffset}`,
+      });
     }
-    nodes.push(
-      <mark
-        key={`${clause.id}-${relStart}-${relEnd}`}
-        title={`Vague term (${hit.category.replace('_', ' ')}): ${hit.riskHint}`}
-        className="rounded bg-amber-100/90 px-0.5 text-amber-950 underline decoration-amber-500 decoration-dotted underline-offset-2 dark:bg-amber-900/50 dark:text-amber-100 dark:decoration-amber-400"
-      >
-        {clause.text.slice(relStart, relEnd)}
-      </mark>
-    );
-    cursor = relEnd;
+
+    segments.push({
+      type: 'clause',
+      clause,
+      key: `clause-${clause.id}`,
+    });
+    cursor = clause.endOffset;
   }
 
-  if (cursor < clause.text.length) {
-    nodes.push(clause.text.slice(cursor));
+  if (cursor < sourceText.length) {
+    segments.push({
+      type: 'gap',
+      text: sourceText.slice(cursor),
+      key: `gap-tail-${cursor}`,
+    });
   }
 
-  return nodes;
+  return segments;
 }
 
 export default function SourcePane({
+  rawInput,
   clauses,
   vagueHits,
-  requirements,
   activeClauseIds,
   activeHighlightTone,
   highlightNonce,
+  isAnalyzing,
   onSelectClause,
   onClearSelection,
+  onReanalyze,
 }: SourcePaneProps) {
-  const clauseRefs = useRef<Record<number, HTMLButtonElement | null>>({});
+  const clauseRefs = useRef<Record<number, HTMLSpanElement | null>>({});
+  const [isEditing, setIsEditing] = useState(false);
+  const [draftText, setDraftText] = useState('');
+  const [inspectedHit, setInspectedHit] = useState<VagueTermHit | null>(null);
 
-  // Group vague hits by clauseId
   const vagueByClause = useMemo(() => {
     const map = new Map<number, VagueTermHit[]>();
     for (const hit of vagueHits) {
@@ -115,174 +117,303 @@ export default function SourcePane({
     return map;
   }, [vagueHits]);
 
-  // Summarize requirement statuses anchored to each clause
-  const statusByClause = useMemo(() => {
-    const map = new Map<number, ClauseSummary>();
-    for (const req of requirements) {
-      for (const cid of req.clause_ids) {
-        const entry = map.get(cid) ?? { confirmed: 0, unclear: 0, triage: 0 };
-        if (req.status === 'Confirmed') entry.confirmed += 1;
-        else if (req.status === 'Unclear') entry.unclear += 1;
-        else if (req.status === 'Needs_User_Call') entry.triage += 1;
-        map.set(cid, entry);
-      }
-    }
-    return map;
-  }, [requirements]);
+  const segments = useMemo(
+    () => buildDocumentSegments(rawInput, clauses),
+    [rawInput, clauses]
+  );
 
-  // Smoothly scroll to the first spotlighted clause whenever selection changes
+  // Smoothly scroll to the first highlighted clause
   useEffect(() => {
-    if (activeClauseIds.length === 0) return;
+    if (isEditing || activeClauseIds.length === 0) return;
     const firstId = activeClauseIds[0];
     const el = clauseRefs.current[firstId];
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
-  }, [activeClauseIds, highlightNonce]);
+  }, [activeClauseIds, highlightNonce, isEditing]);
 
-  const getSpotlightClasses = (isSpotlighted: boolean) => {
+  const getClauseHighlightClasses = (isSpotlighted: boolean) => {
     if (!isSpotlighted) {
-      return 'border-slate-200 bg-white hover:border-slate-300 hover:bg-slate-50/70 dark:border-slate-800 dark:bg-slate-900 dark:hover:border-slate-700 dark:hover:bg-slate-800/60';
+      return 'hover:bg-zinc-100/90 dark:hover:bg-zinc-800/70';
     }
 
     if (activeHighlightTone === 'Confirmed') {
-      return 'border-emerald-500 bg-emerald-50/80 ring-2 ring-emerald-500/30 animate-clause-spotlight dark:border-emerald-500 dark:bg-emerald-950/40 dark:ring-emerald-500/30';
+      return 'bg-emerald-100/80 text-zinc-950 animate-clause-spotlight dark:bg-emerald-500/20 dark:text-zinc-50';
     }
-
     if (activeHighlightTone === 'Unclear') {
-      return 'border-amber-500 bg-amber-50/85 ring-2 ring-amber-500/30 animate-clause-spotlight dark:border-amber-500 dark:bg-amber-950/40 dark:ring-amber-500/30';
+      return 'bg-amber-100/90 text-zinc-950 animate-clause-spotlight dark:bg-amber-500/20 dark:text-zinc-50';
     }
-
     if (activeHighlightTone === 'Needs_User_Call') {
-      return 'border-purple-500 bg-purple-50/85 ring-2 ring-purple-500/30 animate-clause-spotlight dark:border-purple-500 dark:bg-purple-950/40 dark:ring-purple-500/30';
+      return 'bg-violet-100/90 text-zinc-950 animate-clause-spotlight dark:bg-violet-500/20 dark:text-zinc-50';
+    }
+    return 'bg-zinc-200/80 text-zinc-950 animate-clause-spotlight dark:bg-zinc-700/60 dark:text-zinc-50';
+  };
+
+  const renderClauseContent = (clause: IndexedClause, hits: VagueTermHit[]) => {
+    if (hits.length === 0) {
+      return clause.text;
     }
 
-    return 'border-blue-500 bg-blue-50/80 ring-2 ring-blue-500/30 animate-clause-spotlight dark:border-blue-500 dark:bg-blue-950/40 dark:ring-blue-500/30';
+    const validSortedHits = hits
+      .map((hit) => ({
+        hit,
+        relStart: hit.startOffset - clause.startOffset,
+        relEnd: hit.endOffset - clause.startOffset,
+      }))
+      .filter(
+        (item) =>
+          item.relStart >= 0 &&
+          item.relEnd <= clause.text.length &&
+          item.relStart < item.relEnd
+      )
+      .sort((a, b) => a.relStart - b.relStart);
+
+    if (validSortedHits.length === 0) {
+      return clause.text;
+    }
+
+    const nodes: React.ReactNode[] = [];
+    let cursor = 0;
+
+    for (const { hit, relStart, relEnd } of validSortedHits) {
+      if (relStart < cursor) continue;
+      if (relStart > cursor) {
+        nodes.push(clause.text.slice(cursor, relStart));
+      }
+
+      const isInspected =
+        inspectedHit?.clauseId === hit.clauseId &&
+        inspectedHit?.startOffset === hit.startOffset;
+
+      nodes.push(
+        <mark
+          key={`${clause.id}-${relStart}-${relEnd}`}
+          title={hit.riskHint}
+          onMouseEnter={() => setInspectedHit(hit)}
+          onMouseLeave={() =>
+            setInspectedHit((curr) =>
+              curr?.clauseId === hit.clauseId &&
+              curr?.startOffset === hit.startOffset
+                ? null
+                : curr
+            )
+          }
+          onClick={(e) => {
+            e.stopPropagation();
+            setInspectedHit(hit);
+            onSelectClause(clause.id);
+          }}
+          className={`cursor-help rounded-xs bg-transparent text-inherit underline decoration-amber-500/80 decoration-dotted decoration-2 underline-offset-4 transition ${
+            isInspected
+              ? 'bg-amber-100/80 dark:bg-amber-500/25'
+              : 'hover:bg-amber-100/60 dark:hover:bg-amber-500/15'
+          }`}
+        >
+          {clause.text.slice(relStart, relEnd)}
+        </mark>
+      );
+      cursor = relEnd;
+    }
+
+    if (cursor < clause.text.length) {
+      nodes.push(clause.text.slice(cursor));
+    }
+
+    return nodes;
   };
+
+  const handleOpenEdit = () => {
+    setDraftText(rawInput);
+    setInspectedHit(null);
+    setIsEditing(true);
+  };
+
+  const handleCancelEdit = () => {
+    setIsEditing(false);
+    setDraftText('');
+  };
+
+  const handleCommitReanalyze = () => {
+    const trimmed = draftText.trim();
+    if (!trimmed || trimmed.length > MAX_INPUT_CHARS || isAnalyzing) return;
+    setIsEditing(false);
+    onReanalyze(trimmed);
+  };
+
+  const handleEditorKeyDown = (e: React.KeyboardEvent<HTMLTextAreaElement>) => {
+    if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+      e.preventDefault();
+      handleCommitReanalyze();
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      handleCancelEdit();
+    }
+  };
+
+  const draftLength = draftText.length;
+  const isDraftOverLimit = draftLength > MAX_INPUT_CHARS;
 
   return (
     <aside
-      aria-label="Original indexed client request"
-      className="flex flex-col rounded-xl border border-slate-200 bg-white shadow-xs lg:sticky lg:top-20 lg:max-h-[calc(100vh-6.5rem)] dark:border-slate-800 dark:bg-slate-900"
+      aria-label="Client message"
+      className="flex flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white lg:sticky lg:top-20 lg:max-h-[calc(100vh-6.5rem)] dark:border-zinc-800/80 dark:bg-zinc-900"
     >
-      {/* Pane Header */}
-      <div className="border-b border-slate-200 px-4 py-3 dark:border-slate-800">
-        <div className="flex items-center justify-between gap-2">
-          <div className="flex items-center gap-2">
-            <FileText className="h-4 w-4 text-slate-600 dark:text-slate-400" aria-hidden="true" />
-            <h2 className="text-sm font-bold text-slate-900 dark:text-white">
-              Original Request
-            </h2>
-            <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-              {clauses.length} {clauses.length === 1 ? 'clause' : 'clauses'}
-            </span>
-          </div>
+      {/* Clean Pane Header */}
+      <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
+        <h2 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+          Client message
+        </h2>
 
-          {activeClauseIds.length > 0 && (
+        <div className="flex items-center gap-1.5">
+          {!isEditing && activeClauseIds.length > 0 && (
             <button
               type="button"
               onClick={onClearSelection}
-              className="inline-flex items-center gap-1 rounded-md border border-slate-200 bg-slate-50 px-2 py-1 text-[11px] font-medium text-slate-700 transition hover:bg-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
+              className="inline-flex items-center gap-1 rounded-md px-2 py-1 text-xs font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
             >
               <X className="h-3 w-3" aria-hidden="true" />
-              <span>Clear spotlight</span>
+              <span>Clear</span>
+            </button>
+          )}
+
+          {!isEditing && (
+            <button
+              type="button"
+              onClick={handleOpenEdit}
+              disabled={isAnalyzing}
+              className="inline-flex items-center gap-1.5 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none focus:ring-2 focus:ring-zinc-900/15 disabled:opacity-50 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+            >
+              <Pencil className="h-3 w-3" aria-hidden="true" />
+              <span>Edit</span>
             </button>
           )}
         </div>
-
-        {/* Accessible Legend (Color + Icon + Text) */}
-        <div className="mt-2.5 flex flex-wrap items-center gap-2 text-[11px]">
-          <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 font-medium text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/50 dark:text-emerald-300">
-            <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-            Confirmed
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 font-medium text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/50 dark:text-amber-300">
-            <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-            Unclear
-          </span>
-          <span className="inline-flex items-center gap-1 rounded-full border border-purple-200 bg-purple-50 px-2 py-0.5 font-medium text-purple-900 dark:border-purple-800/70 dark:bg-purple-950/50 dark:text-purple-300">
-            <HelpCircle className="h-3 w-3" aria-hidden="true" />
-            Needs Your Call
-          </span>
-        </div>
       </div>
 
-      {/* Scrollable Indexed Clauses */}
-      <div className="flex-1 space-y-2.5 overflow-y-auto p-4">
-        {clauses.map((clause) => {
-          const isSpotlighted = activeClauseIds.includes(clause.id);
-          const summary = statusByClause.get(clause.id) ?? {
-            confirmed: 0,
-            unclear: 0,
-            triage: 0,
-          };
-          const hits = vagueByClause.get(clause.id) ?? [];
+      {/* Body: Inline Editor OR Natural Reading Document */}
+      {isEditing ? (
+        <div className="flex flex-1 flex-col p-4 sm:p-5">
+          <label htmlFor="inline-source-editor" className="sr-only">
+            Edit client message
+          </label>
+          <textarea
+            id="inline-source-editor"
+            autoFocus
+            rows={9}
+            value={draftText}
+            maxLength={MAX_INPUT_CHARS}
+            onChange={(e) => setDraftText(e.target.value)}
+            onKeyDown={handleEditorKeyDown}
+            className="min-h-[200px] w-full flex-1 resize-y rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 text-[15px] leading-relaxed text-zinc-900 focus:border-zinc-400 focus:bg-white focus:outline-none focus:ring-4 focus:ring-zinc-900/5 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-100 dark:focus:border-zinc-600 dark:focus:bg-zinc-950"
+          />
 
-          return (
-            <button
-              key={`${clause.id}-${isSpotlighted ? highlightNonce : 0}`}
-              ref={(node) => {
-                clauseRefs.current[clause.id] = node;
-              }}
-              type="button"
-              onClick={() => onSelectClause(clause.id)}
-              aria-pressed={isSpotlighted}
-              className={`group block w-full rounded-lg border p-3 text-left transition focus:outline-none focus:ring-2 focus:ring-blue-600/40 ${getSpotlightClasses(
-                isSpotlighted
-              )}`}
+          <div className="mt-3 flex items-center justify-between gap-2">
+            <span
+              className={`text-xs ${
+                isDraftOverLimit
+                  ? 'font-medium text-rose-600 dark:text-rose-400'
+                  : 'text-zinc-400 dark:text-zinc-500'
+              }`}
             >
-              {/* Clause Top Metadata */}
-              <div className="mb-1.5 flex flex-wrap items-center justify-between gap-1.5">
-                <span className="inline-flex items-center rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[11px] font-bold text-white dark:bg-slate-700">
-                  [C{clause.id}]
-                </span>
+              {draftLength >= MAX_INPUT_CHARS * 0.7
+                ? `${draftLength.toLocaleString()} / ${MAX_INPUT_CHARS.toLocaleString()}`
+                : 'Ctrl + Enter to update'}
+            </span>
 
-                <div className="flex flex-wrap items-center gap-1.5">
-                  {summary.confirmed > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-emerald-200 bg-emerald-50 px-2 py-0.5 text-[10px] font-semibold text-emerald-800 dark:border-emerald-800/70 dark:bg-emerald-950/60 dark:text-emerald-300">
-                      <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
-                      Confirmed ({summary.confirmed})
-                    </span>
-                  )}
-                  {summary.unclear > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-amber-200 bg-amber-50 px-2 py-0.5 text-[10px] font-semibold text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-300">
-                      <AlertTriangle className="h-3 w-3" aria-hidden="true" />
-                      Unclear ({summary.unclear})
-                    </span>
-                  )}
-                  {summary.triage > 0 && (
-                    <span className="inline-flex items-center gap-1 rounded-full border border-purple-200 bg-purple-50 px-2 py-0.5 text-[10px] font-semibold text-purple-900 dark:border-purple-800/70 dark:bg-purple-950/60 dark:text-purple-300">
-                      <HelpCircle className="h-3 w-3" aria-hidden="true" />
-                      Needs Your Call ({summary.triage})
-                    </span>
-                  )}
-                </div>
-              </div>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={handleCancelEdit}
+                className="rounded-lg px-3 py-1.5 text-[13px] font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                onClick={handleCommitReanalyze}
+                disabled={
+                  draftText.trim().length < 5 || isDraftOverLimit || isAnalyzing
+                }
+                className="inline-flex items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 py-1.5 text-[13px] font-medium text-white transition hover:bg-zinc-800 disabled:cursor-not-allowed disabled:opacity-40 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+              >
+                <span>Re-analyze</span>
+                <ArrowRight className="h-3.5 w-3.5" aria-hidden="true" />
+              </button>
+            </div>
+          </div>
+        </div>
+      ) : (
+        <>
+          <div className="flex-1 overflow-y-auto px-5 py-5">
+            <div className="whitespace-pre-wrap text-[15px] leading-7 text-zinc-800 dark:text-zinc-200">
+              {segments.map((segment) => {
+                if (segment.type === 'gap') {
+                  return <span key={segment.key}>{segment.text}</span>;
+                }
 
-              {/* Verbatim Clause Text */}
-              <p className="text-sm leading-relaxed text-slate-800 dark:text-slate-100">
-                {renderClauseTextWithVagueHits(clause, hits)}
-              </p>
+                const { clause } = segment;
+                const isSpotlighted = activeClauseIds.includes(clause.id);
+                const hits = vagueByClause.get(clause.id) ?? [];
 
-              {/* Subtle Vague Term Count Note */}
-              {hits.length > 0 && (
-                <p className="mt-2 text-[11px] text-amber-800 dark:text-amber-300">
-                  Flagged buzzwords:{' '}
-                  <span className="font-medium">
-                    {hits.map((h) => `"${h.term}"`).join(', ')}
+                return (
+                  <span
+                    key={`${segment.key}-${isSpotlighted ? highlightNonce : 0}`}
+                    ref={(node) => {
+                      clauseRefs.current[clause.id] = node;
+                    }}
+                    role="button"
+                    tabIndex={0}
+                    aria-pressed={isSpotlighted}
+                    onClick={() => onSelectClause(clause.id)}
+                    onKeyDown={(e) => {
+                      if (e.key === 'Enter' || e.key === ' ') {
+                        e.preventDefault();
+                        onSelectClause(clause.id);
+                      }
+                    }}
+                    className={`cursor-pointer rounded-sm px-0.5 py-0.5 transition-colors focus:outline-none focus:ring-2 focus:ring-zinc-900/20 dark:focus:ring-zinc-100/25 ${getClauseHighlightClasses(
+                      isSpotlighted
+                    )}`}
+                  >
+                    {renderClauseContent(clause, hits)}
                   </span>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Quiet Contextual Hint Bar (Non-clipping hover/tap detail for vague phrases) */}
+          {(inspectedHit || vagueHits.length > 0) && (
+            <div className="border-t border-zinc-100 bg-zinc-50/70 px-5 py-2.5 text-xs dark:border-zinc-800/80 dark:bg-zinc-950/40">
+              {inspectedHit ? (
+                <div className="flex items-start justify-between gap-2 text-zinc-700 dark:text-zinc-300">
+                  <p className="leading-snug">
+                    <span className="font-semibold text-amber-800 dark:text-amber-300">
+                      &ldquo;{inspectedHit.term}&rdquo;
+                    </span>{' '}
+                    — {inspectedHit.riskHint}
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => setInspectedHit(null)}
+                    aria-label="Dismiss hint"
+                    className="shrink-0 text-zinc-400 hover:text-zinc-700 dark:hover:text-zinc-200"
+                  >
+                    <X className="h-3.5 w-3.5" aria-hidden="true" />
+                  </button>
+                </div>
+              ) : (
+                <p className="text-zinc-500 dark:text-zinc-400">
+                  <span className="underline decoration-amber-500/80 decoration-dotted decoration-2 underline-offset-4">
+                    Underlined phrases
+                  </span>{' '}
+                  are vague or risky. Hover or tap one to see why.
                 </p>
               )}
-            </button>
-          );
-        })}
-      </div>
-
-      {/* Pane Footer Hint */}
-      <div className="border-t border-slate-200 bg-slate-50/70 px-4 py-2 text-[11px] text-slate-500 dark:border-slate-800 dark:bg-slate-900/80 dark:text-slate-400">
-        Click any <span className="font-mono font-semibold">[C#]</span> pill on the right to
-        spotlight its exact verbatim source sentence here.
-      </div>
+            </div>
+          )}
+        </>
+      )}
     </aside>
   );
 }

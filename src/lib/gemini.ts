@@ -22,6 +22,35 @@ const DEFAULT_PRIMARY_MODEL = 'gemini-3.8-flash';
 const DEFAULT_FALLBACK_MODEL = 'gemini-3.5-flash-lite';
 const PASS_TIMEOUT_MS = 22_000;
 
+/**
+ * Deterministic safety net catching Pass 2 notes that describe Pass 1 extractor
+ * overreach/hallucination rather than client-authored ambiguity.
+ */
+const EXTRACTOR_OVERREACH_PATTERNS: RegExp[] = [
+  /\bpass\s*1\b/i,
+  /\bextractor\b/i,
+  /\boverreach\b/i,
+  /\bhallucinat\w*\b/i,
+  /\bextrapolat\w*\b/i,
+  /\binvent(?:ed|s|ing)?\b/i,
+  /\bfabricat(?:ed|es|ing)?\b/i,
+  /\b(?:specifies|assumes|assumed|adds|added|introduces|introduced|claims|claimed)\b.{0,80}\b(?:not\s+(?:explicitly\s+)?(?:stated|mentioned|detailed|specified|present|supported)|unstated|source\s+text|cited\s+clause)/i,
+  /\b(?:form\s+factors?|tech\s+stack|platform\s+targets?)\b.{0,60}\b(?:not\s+(?:explicitly\s+)?(?:stated|mentioned|detailed|specified)|unstated)/i,
+];
+
+function isExtractorOverreachAuditNote(
+  reason: string,
+  riskNote?: string
+): boolean {
+  const combined = `${reason} ${riskNote ?? ''}`.trim();
+  if (!combined) return false;
+  return EXTRACTOR_OVERREACH_PATTERNS.some((pattern) => pattern.test(combined));
+}
+
+function normalizeComparable(text: string): string {
+  return text.toLowerCase().replace(/\s+/g, ' ').trim();
+}
+
 interface Pass1SchemaResponse {
   requirements?: Array<{
     category: RequirementCategory;
@@ -47,7 +76,12 @@ interface Pass1SchemaResponse {
 
 interface Pass2AuditDecision {
   index: number;
-  verdict: 'kept' | 'demoted_to_unclear' | 'demoted_to_triage' | 'stripped';
+  verdict:
+    | 'kept'
+    | 'trimmed'
+    | 'demoted_to_unclear'
+    | 'demoted_to_triage'
+    | 'stripped';
   reason: string;
   revised_statement?: string;
   risk_note?: string;
@@ -64,13 +98,19 @@ function buildPass1Schema(validPillarKeys: string[]): Schema {
       requirements: {
         type: Type.ARRAY,
         description:
-          'All explicit requirements, vague/unclear terms, and conditional borderline items strictly anchored to integer clause_ids.',
+          'All explicit requirements, vague/unclear terms, and tentative borderline items strictly anchored to integer clause_ids.',
         items: {
           type: Type.OBJECT,
           properties: {
             category: {
               type: Type.STRING,
-              enum: ['Deliverable', 'Feature', 'Constraint', 'Timeline', 'Responsibility'],
+              enum: [
+                'Deliverable',
+                'Feature',
+                'Constraint',
+                'Timeline',
+                'Responsibility',
+              ],
             },
             pillarKey: {
               type: Type.STRING,
@@ -85,17 +125,18 @@ function buildPass1Schema(validPillarKeys: string[]): Schema {
             statement: {
               type: Type.STRING,
               description:
-                'Concise, strictly non-extrapolated summary using only facts present in the cited clauses.',
+                'Concise, strictly non-extrapolated summary using only facts present in the cited clauses. Never add unstated form factors, platforms, or tech stacks.',
             },
             clause_ids: {
               type: Type.ARRAY,
               items: { type: Type.INTEGER },
-              description: 'One or more 1-based integer clause IDs from the indexed input.',
+              description:
+                'One or more 1-based integer clause IDs from the indexed input.',
             },
             risk_note: {
               type: Type.STRING,
               description:
-                'Required when status is Unclear or Needs_User_Call: brief explanation of the delivery/scope risk.',
+                'Required when status is Unclear or Needs_User_Call: brief explanation of the client-side delivery/scope risk.',
             },
           },
           required: ['category', 'status', 'statement', 'clause_ids'],
@@ -103,15 +144,25 @@ function buildPass1Schema(validPillarKeys: string[]): Schema {
       },
       deliverables: {
         type: Type.ARRAY,
-        description: 'Concrete actionable build checklist items grounded in source clauses.',
+        description:
+          'Actionable build items anchored strictly to valid integer clause_ids explicitly stating each page or feature.',
         items: {
           type: Type.OBJECT,
           properties: {
-            title: { type: Type.STRING },
-            status: { type: Type.STRING, enum: ['Confirmed', 'To be confirmed'] },
+            title: {
+              type: Type.STRING,
+              description:
+                'Concise title for ONE specific page, feature, or data migration explicitly stated in the cited clauses.',
+            },
+            status: {
+              type: Type.STRING,
+              enum: ['Confirmed', 'To be confirmed'],
+            },
             clause_ids: {
               type: Type.ARRAY,
               items: { type: Type.INTEGER },
+              description:
+                'One or more 1-based integer clause IDs explicitly mentioning this item.',
             },
             note: { type: Type.STRING },
           },
@@ -121,16 +172,24 @@ function buildPass1Schema(validPillarKeys: string[]): Schema {
       questions: {
         type: Type.ARRAY,
         description:
-          '5 to 8 concise, polite, non-confrontational client clarification questions ordered by priority.',
+          '5 to 7 concise, friendly, jargon-free client clarification questions ordered by priority (one question per topic, roughly 12–20 words each).',
         items: {
           type: Type.OBJECT,
           properties: {
             priority: { type: Type.STRING, enum: ['P1', 'P2', 'P3'] },
             categoryLabel: {
               type: Type.STRING,
-              enum: ['Scope & Deadline', 'Content & Ownership', 'Design & Polish'],
+              enum: [
+                'Scope & Deadline',
+                'Content & Ownership',
+                'Design & Polish',
+              ],
             },
-            question: { type: Type.STRING },
+            question: {
+              type: Type.STRING,
+              description:
+                'One crisp, friendly, phone-scannable sentence (roughly 12–20 words). Acknowledge what the client already stated, offer simple A/B choices where helpful, and avoid all developer jargon.',
+            },
             sourceRef: {
               type: Type.STRING,
               description: 'Short reference such as "[C4]" or "Missing: Deadline".',
@@ -154,24 +213,35 @@ const PASS2_AUDIT_SCHEMA: Schema = {
         properties: {
           index: {
             type: Type.INTEGER,
-            description: 'Zero-based index matching the input candidate Confirmed item.',
+            description:
+              'Zero-based index matching the input candidate Confirmed item.',
           },
           verdict: {
             type: Type.STRING,
-            enum: ['kept', 'demoted_to_unclear', 'demoted_to_triage', 'stripped'],
+            enum: [
+              'kept',
+              'trimmed',
+              'demoted_to_unclear',
+              'demoted_to_triage',
+              'stripped',
+            ],
+            description:
+              'Use "demoted_to_unclear" ONLY for ambiguity written by the client. Use "trimmed" or "stripped" whenever Pass 1 invented or extrapolated wording not in the cited clause.',
           },
           reason: {
             type: Type.STRING,
-            description: 'Short, concrete audit justification citing what is or is not in the clause.',
+            description:
+              'Short, concrete audit justification citing what is or is not in the clause.',
           },
           revised_statement: {
             type: Type.STRING,
             description:
-              'Optional tighter statement if kept or demoted, stripping any extra assumed wording.',
+              'REQUIRED when verdict is "trimmed": strictly grounded replacement statement containing ONLY facts present in the cited [C#] clauses, with all Pass 1 additions removed. Optional for kept/demoted.',
           },
           risk_note: {
             type: Type.STRING,
-            description: 'Required if demoted_to_unclear or demoted_to_triage.',
+            description:
+              'Required ONLY if verdict is "demoted_to_unclear" or "demoted_to_triage". Must describe the client-authored ambiguity or tentative phrasing—never Pass 1 overreach.',
           },
         },
         required: ['index', 'verdict', 'reason'],
@@ -181,10 +251,17 @@ const PASS2_AUDIT_SCHEMA: Schema = {
   required: ['decisions'],
 };
 
-async function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
+async function withTimeout<T>(
+  promise: Promise<T>,
+  ms: number,
+  label: string
+): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const timeoutPromise = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    timer = setTimeout(
+      () => reject(new Error(`${label} timed out after ${ms}ms`)),
+      ms
+    );
   });
 
   try {
@@ -249,8 +326,6 @@ export interface DualPassParams {
  * Layer 2: Skeptical Adversarial Assumption Auditor (Pass 2) + Deterministic 5-Pillar Guardrail
  * Layer 3: Confidence-Gated HITL Triage classification
  */
-
-
 export async function runDualPassGeminiAnalysis(
   params: DualPassParams
 ): Promise<BriefAnalysisResult> {
@@ -260,8 +335,10 @@ export async function runDualPassGeminiAnalysis(
   }
 
   const explicitModel = params.model?.trim();
-  const primaryModel = explicitModel || process.env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
-  const envFallback = process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+  const primaryModel =
+    explicitModel || process.env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+  const envFallback =
+    process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
   const pass2BackupModel =
     envFallback !== primaryModel
       ? envFallback
@@ -286,35 +363,43 @@ export async function runDualPassGeminiAnalysis(
           .join('\n')
       : 'None detected by regex pre-scanner.';
 
-  const pass1SystemInstruction = `You are BriefReady Pass 1, an evidence-anchored technical scoping analyst.
+  const pass1SystemInstruction = `You are BriefReady Pass 1, an evidence-anchored project scoping analyst.
 Your #1 non-negotiable invariant: ZERO SILENT ASSUMPTIONS.
-Never invent page counts, sitemaps, payment gateways (Stripe/Razorpay), hosting providers, copywriting ownership, or timelines not explicitly stated in the indexed client message.
+Never invent page counts, sitemaps, form factors ("desktop and mobile web"), payment gateways (Stripe/Razorpay), hosting providers, copywriting ownership, tech stacks, or timelines not explicitly stated in the indexed client message.
 
 STRICT RULES:
 1. Every requirement MUST reference integer clause_ids strictly within [1..${params.clauses.length}]. Never fabricate IDs.
 2. Status rules:
-   - "Confirmed": ONLY explicit facts, deliverables, features, or constraints directly stated in the cited clauses.
-   - "Unclear": Subjective buzzwords ("modern", "clean", "simple", "aesthetic", "intuitive"), vague urgency ("ASAP", "quickly", "very soon"), or ambiguous scope ("etc", "easily"). Always include a concise risk_note.
-   - "Needs_User_Call": Conditional or tentative phrasing ("maybe", "if possible", "ideally", "if time permits", "probably", "if not too hard"). Never put conditional items in Confirmed.
+   - "Confirmed": ONLY explicit facts, deliverables, features, or constraints directly stated in the cited clauses. Use strictly grounded wording—never embellish with unstated qualifiers or platforms.
+   - "Unclear": Subjective buzzwords actually written by the client ("modern", "clean", "simple", "aesthetic", "intuitive"), vague urgency ("ASAP", "quickly", "very soon"), or ambiguous scope ("etc", "easily"). Always include a concise risk_note.
+   - "Needs_User_Call": Tentative phrasing ("maybe", "if possible", "ideally", "if time permits", "probably", "if not too hard"). Never put tentative items in Confirmed.
 3. Pillar tagging (pillarKey):
    - Set pillarKey to a specific preset key ONLY when a Confirmed requirement concretely resolves that ENTIRE pillar.
    - Example: Mentioning "menu page and contact form" does NOT resolve "pages_scope" (total sitemap/page count is still unstated). Use "none".
    - Example: Saying "ASAP" or "quickly" NEVER resolves "deadline". Use "none".
-   - Example: Mentioning "contact form" without stating destination email/action does NOT resolve "core_features". Use "none".
-4. Deliverables: List only deliverables grounded in source clauses. Conditional items must have status "To be confirmed".
-5. Client Questions: Produce 5 to 7 concise, polite, ready-to-send questions grouped as P1 (Scope & Deadline), P2 (Content & Ownership), and P3 (Design & Polish).`;
+   - Example: Mentioning "contact form" without stating where inquiries go does NOT resolve "core_features". Use "none".
+4. Deliverables:
+   - List ONE item per distinct page or feature explicitly stated in the cited clauses, anchored to valid integer clause_ids.
+   - Tentative items ("maybe", "if possible", "if time permits") must have status "To be confirmed".
+5. Client Questions (Mobile-Friendly, Human & Jargon-Free):
+   - Produce 5 to 7 concise, warm, ready-to-send questions grouped as P1 (Scope & Deadline — quote blockers & tentative features), P2 (Content & Ownership — text/photos, domain/hosting, revisions), and P3 (Design & Polish — visual references/style).
+   - ONE crisp, phone-scannable sentence per question (roughly 12–20 words). Never write multi-sentence paragraphs.
+   - NEVER repeat the same topic twice (e.g., ask at most ONE question about visual references, ONE about deadline, ONE about hosting/revisions).
+   - BAN ALL DEVELOPER JARGON: Never use phrases like "conditional", "module", "submission destinations", "sign-off criteria", "third-party integrations", "acceptance criteria", "user workflows", or "Phase 1 launch vs deferred to Phase 2".
+   - ACKNOWLEDGE WHAT THE CLIENT ALREADY SAID: Reference their stated pages or features naturally (e.g., "Besides class timings, trainer profiles, and the free trial form, do you need any other pages?").
+   - OFFER SIMPLE A/B CHOICES WHERE HELPFUL: Make replies effortless on a phone (e.g., "When someone books a free trial, should it go to your email, WhatsApp, or a booking tool you already use?").`;
 
   const pass1UserPrompt = `PROJECT PRESET: ${preset.name}
 PRESET PILLARS TO CHECK:
 ${pillarGuide}
 
-PRE-SCANNED VAGUE / CONDITIONAL CUES:
+PRE-SCANNED VAGUE / TENTATIVE CUES:
 ${preScanGuide}
 
 INDEXED CLIENT REQUEST:
 ${indexedText}
 
-Extract grounded requirements, deliverables checklist, and prioritized client questions strictly obeying the schema.`;
+Extract grounded requirements, deliverables, and concise, jargon-free client questions strictly obeying the schema.`;
 
   const pass1Schema = buildPass1Schema(validPillarKeys);
 
@@ -332,8 +417,6 @@ Extract grounded requirements, deliverables checklist, and prioritized client qu
       label: `Pass 1 (${primaryModel})`,
     });
   } catch (primaryErr) {
-    // When route.ts drives the model cascade via params.model, throw immediately
-    // so route.ts advances to the next candidate without duplicate retries.
     if (explicitModel || envFallback === primaryModel) {
       throw primaryErr;
     }
@@ -349,7 +432,9 @@ Extract grounded requirements, deliverables checklist, and prioritized client qu
     warning = `Primary model (${primaryModel}) was busy; completed smoothly using ${envFallback}.`;
   }
 
-  const rawRequirements: RawRequirementInput[] = (pass1Result.requirements ?? []).map((r) => ({
+  const rawRequirements: RawRequirementInput[] = (
+    pass1Result.requirements ?? []
+  ).map((r) => ({
     category: r.category,
     pillarKey: r.pillarKey && r.pillarKey !== 'none' ? r.pillarKey : undefined,
     status: r.status,
@@ -359,22 +444,25 @@ Extract grounded requirements, deliverables checklist, and prioritized client qu
     assumption_audit_passed: r.status !== 'Confirmed',
   }));
 
-  const rawDeliverables: RawDeliverableInput[] = (pass1Result.deliverables ?? []).map((d) => ({
+  const rawDeliverables: RawDeliverableInput[] = (
+    pass1Result.deliverables ?? []
+  ).map((d) => ({
     title: d.title,
     status: d.status,
     clause_ids: Array.isArray(d.clause_ids) ? d.clause_ids : [],
     note: d.note,
   }));
 
-  const rawQuestions: RawQuestionInput[] = (pass1Result.questions ?? []).map((q) => ({
-    priority: q.priority,
-    categoryLabel: q.categoryLabel,
-    question: q.question,
-    sourceRef: q.sourceRef,
-  }));
+  const rawQuestions: RawQuestionInput[] = (pass1Result.questions ?? []).map(
+    (q) => ({
+      priority: q.priority,
+      categoryLabel: q.categoryLabel,
+      question: q.question,
+      sourceRef: q.sourceRef,
+    })
+  );
 
   // --- LAYER 2: PASS 2 ADVERSARIAL ASSUMPTION AUDITOR ---
-  // Compact payload: audit ONLY candidate Confirmed items against indexed source clauses.
   const confirmedIndices: number[] = [];
   rawRequirements.forEach((req, idx) => {
     if (req.status === 'Confirmed') confirmedIndices.push(idx);
@@ -391,13 +479,18 @@ Extract grounded requirements, deliverables checklist, and prioritized client qu
     }));
 
     const pass2SystemInstruction = `You are BriefReady Pass 2, a skeptical Adversarial Assumption Auditor.
-Your ONLY job is to audit candidate "Confirmed" requirements against the exact indexed client clauses and catch hidden extrapolations.
+Your ONLY job is to audit Pass 1's candidate "Confirmed" requirements against the exact indexed client clauses and strictly separate CLIENT AMBIGUITY from PASS 1 EXTRACTOR OVERREACH.
 
-Audit Criteria:
-- "kept": The statement is 100% directly supported by its cited clauses with zero unstated additions. (You may tighten wording in revised_statement if needed.)
-- "demoted_to_triage": The cited clause uses conditional/tentative language ("maybe", "if possible", "probably", "ideally", "if time permits") and must go to human triage.
-- "demoted_to_unclear": The claim relies on subjective adjectives ("modern", "clean", "fast") or vague deadlines ("ASAP", "soon") rather than concrete verifiable facts.
-- "stripped": The claim invents tech stacks, payment processors (Stripe/Razorpay), page counts, hosting, or features NOT actually stated in the cited clauses.
+CRITICAL DISTINCTION:
+- NEVER use "demoted_to_unclear" when Pass 1 invented or extrapolated details not present in the cited [C#] clause (e.g., Pass 1 wrote "desktop and mobile web", "Stripe", or "React" when the client never said that). Showing Pass 1's own hallucination as a client-facing Unclear risk card misleads freelancers into thinking the client said it.
+- Instead, handle Pass 1 overreach silently via "trimmed" (if a grounded core exists) or "stripped" (if the entire claim is fabricated).
+
+Audit Verdicts:
+1. "kept": The statement is 100% directly supported by its cited [C#] clauses with zero unstated additions and zero client-side vagueness or tentative wording.
+2. "trimmed": PASS 1 EXTRACTOR OVERREACH (salvageable core). The core requirement IS in the cited [C#] clauses, but Pass 1 added unstated wording, form factors (e.g., "desktop and mobile web"), platforms, or tech assumptions. You MUST supply a concise "revised_statement" containing ONLY what is explicitly grounded in the cited [C#] clauses, and explain the removed Pass 1 overreach in "reason".
+3. "stripped": PASS 1 EXTRACTOR HALLUCINATION (no grounded core). The claim invents tech stacks, payment processors (Stripe/Razorpay), page counts, hosting, or features NOT actually stated in the cited [C#] clauses.
+4. "demoted_to_unclear": CLIENT AMBIGUITY ONLY. Use ONLY when the client themselves wrote subjective adjectives ("modern", "clean", "sleek", "fast"), vague urgency ("ASAP", "soon"), or open-ended scope ("etc.") in the cited [C#] clauses. The "risk_note" must explain the client's ambiguity—never Pass 1's wording.
+5. "demoted_to_triage": CLIENT TENTATIVE PHRASING ONLY. Use ONLY when the cited [C#] clause itself uses tentative language ("maybe", "if possible", "probably", "ideally", "if time permits") and needs human triage.
 
 Return one decision for EVERY candidate index.`;
 
@@ -418,7 +511,6 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
         label: `Pass 2 Audit (${modelUsed})`,
       });
     } catch {
-      // If Pass 2 fails on active model, try backup model once before proceeding with guardrail only
       if (modelUsed !== pass2BackupModel) {
         try {
           pass2Result = await generateStructured<Pass2SchemaResponse>({
@@ -447,12 +539,13 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
 
       confirmedIndices.forEach((reqIdx, auditIdx) => {
         const req = rawRequirements[reqIdx];
+        const originalStatement = req.statement;
         const decision = decisionMap.get(auditIdx);
 
         if (!decision) {
           req.assumption_audit_passed = true;
           auditLog.push({
-            originalStatement: req.statement,
+            originalStatement,
             action: 'kept',
             reason: 'Directly verified against cited clause.',
             clause_ids: req.clause_ids,
@@ -460,47 +553,117 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
           return;
         }
 
+        const revised = decision.revised_statement?.trim() || undefined;
+        const hasDifferentRevision =
+          Boolean(revised) &&
+          normalizeComparable(revised!) !== normalizeComparable(originalStatement);
+
+        let effectiveVerdict: AdversarialAuditAction['action'] =
+          decision.verdict;
+        if (
+          effectiveVerdict === 'demoted_to_unclear' &&
+          isExtractorOverreachAuditNote(decision.reason, decision.risk_note)
+        ) {
+          effectiveVerdict = hasDifferentRevision ? 'trimmed' : 'stripped';
+        } else if (
+          effectiveVerdict === 'kept' &&
+          hasDifferentRevision &&
+          isExtractorOverreachAuditNote(decision.reason)
+        ) {
+          effectiveVerdict = 'trimmed';
+        }
+
+        if (effectiveVerdict === 'trimmed') {
+          if (revised) {
+            req.statement = revised;
+            req.risk_note = undefined;
+            req.assumption_audit_passed = true;
+            auditLog.push({
+              originalStatement,
+              action: 'trimmed',
+              revisedStatement: revised,
+              reason: decision.reason,
+              clause_ids: req.clause_ids,
+            });
+          } else {
+            strippedReqIndices.add(reqIdx);
+            auditLog.push({
+              originalStatement,
+              action: 'stripped',
+              reason: decision.reason,
+              clause_ids: req.clause_ids,
+            });
+          }
+          return;
+        }
+
+        if (effectiveVerdict === 'stripped') {
+          strippedReqIndices.add(reqIdx);
+          auditLog.push({
+            originalStatement,
+            action: 'stripped',
+            reason: decision.reason,
+            clause_ids: req.clause_ids,
+          });
+          return;
+        }
+
+        if (effectiveVerdict === 'demoted_to_unclear') {
+          req.status = 'Unclear';
+          req.pillarKey = undefined;
+          if (revised) req.statement = revised;
+          req.risk_note = decision.risk_note?.trim() || decision.reason;
+          req.assumption_audit_passed = true;
+          auditLog.push({
+            originalStatement,
+            action: 'demoted_to_unclear',
+            revisedStatement: hasDifferentRevision ? revised : undefined,
+            reason: decision.reason,
+            clause_ids: req.clause_ids,
+          });
+          return;
+        }
+
+        if (effectiveVerdict === 'demoted_to_triage') {
+          req.status = 'Needs_User_Call';
+          req.pillarKey = undefined;
+          if (revised) req.statement = revised;
+          req.risk_note = decision.risk_note?.trim() || decision.reason;
+          req.assumption_audit_passed = true;
+          auditLog.push({
+            originalStatement,
+            action: 'demoted_to_triage',
+            revisedStatement: hasDifferentRevision ? revised : undefined,
+            reason: decision.reason,
+            clause_ids: req.clause_ids,
+          });
+          return;
+        }
+
+        if (revised) req.statement = revised;
+        req.assumption_audit_passed = true;
         auditLog.push({
-          originalStatement: req.statement,
-          action: decision.verdict,
+          originalStatement,
+          action: 'kept',
+          revisedStatement: hasDifferentRevision ? revised : undefined,
           reason: decision.reason,
           clause_ids: req.clause_ids,
         });
-
-        if (decision.verdict === 'stripped') {
-          strippedReqIndices.add(reqIdx);
-        } else if (decision.verdict === 'demoted_to_unclear') {
-          req.status = 'Unclear';
-          req.pillarKey = undefined;
-          if (decision.revised_statement?.trim()) req.statement = decision.revised_statement.trim();
-          req.risk_note = decision.risk_note?.trim() || decision.reason;
-          req.assumption_audit_passed = true;
-        } else if (decision.verdict === 'demoted_to_triage') {
-          req.status = 'Needs_User_Call';
-          req.pillarKey = undefined;
-          if (decision.revised_statement?.trim()) req.statement = decision.revised_statement.trim();
-          req.risk_note = decision.risk_note?.trim() || decision.reason;
-          req.assumption_audit_passed = true;
-        } else {
-          if (decision.revised_statement?.trim()) req.statement = decision.revised_statement.trim();
-          req.assumption_audit_passed = true;
-        }
       });
 
-      // Remove stripped hallucinations cleanly
       for (let i = rawRequirements.length - 1; i >= 0; i--) {
         if (strippedReqIndices.has(i)) {
           rawRequirements.splice(i, 1);
         }
       }
     } else {
-      // Pass 2 timed out: mark items and warn transparently while deterministic guardrail still protects invariants
       for (const reqIdx of confirmedIndices) {
         rawRequirements[reqIdx].assumption_audit_passed = true;
         auditLog.push({
           originalStatement: rawRequirements[reqIdx].statement,
           action: 'kept',
-          reason: 'Verified via Deterministic Guardrail (Pass 2 critic timed out).',
+          reason:
+            'Verified via Deterministic Guardrail (Pass 2 critic timed out).',
           clause_ids: rawRequirements[reqIdx].clause_ids,
         });
       }
@@ -521,7 +684,9 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
     auditLog,
   });
 
-  const strippedOrDemotedCount = guarded.auditLog.filter((a) => a.action !== 'kept').length;
+  const strippedOrDemotedCount = guarded.auditLog.filter(
+    (a) => a.action !== 'kept'
+  ).length;
 
   return {
     rawInput: params.normalizedInput,

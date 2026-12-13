@@ -2,11 +2,65 @@ import { IndexedClause, VagueTermCategory, VagueTermHit } from './types';
 
 export const MAX_INPUT_CHARS = 8000;
 
+export interface RevisionTrapHit {
+  term: string;
+  clauseId: number;
+  startOffset: number;
+  endOffset: number;
+  riskHint: string;
+}
+
 interface VaguePatternRule {
   category: VagueTermCategory;
   riskHint: string;
   terms: string[];
 }
+
+interface RevisionTrapRule {
+  pattern: RegExp;
+  riskHint: string;
+}
+
+const REVISION_TRAP_RISK_HINT =
+  'Revision / Sign-Off Risk: Late-stage stakeholder review or open-ended revision phrasing risks unpriced rework and deadline slips unless sign-off milestones and revision caps are locked before build.';
+
+const REVISION_TRAP_RULES: RevisionTrapRule[] = [
+  {
+    pattern:
+      /\b(?:review|check|look\s+(?:at|over)|go\s+through|approve|sign\s*off)\b[^.!?\n]{0,60}\b(?:once\s+(?:it(?:'s|\s+is)?|everything(?:'s|\s+is)?|the\s+(?:site|app|mvp|build|store|project)\s+is)\s+(?:up\s+and\s+running|built|live|done|ready|finished|complete|completed)|once\s+built|after\s+(?:it(?:'s|\s+is)?\s+)?(?:built|build|launch|development|completion|it\s+goes\s+live)|at\s+the\s+end|later(?:\s+on)?)\b/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+  {
+    pattern:
+      /\bonce\s+(?:it(?:'s|\s+is)?|everything(?:'s|\s+is)?|the\s+(?:site|app|mvp|build|store|project)\s+is)\s+(?:up\s+and\s+running|built|live|done|ready|finished)\b(?:[^.!?\n]{0,60}\b(?:review|tweak|adjust|change|changes|refine|revise|modify|feedback|rework|polish)\b)?/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+  {
+    pattern:
+      /\b(?:tweak|adjust|change|refine|revise|modify|rework)\s+(?:the\s+)?(?:flow|flows|ux|ui|layout|design|pages?|screens?|features?|everything|things|stuff)\b/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+  {
+    pattern:
+      /\b(?:changes|tweaks|edits|revisions|adjustments|modifications)\s+(?:after|once|post[- ]?launch|post[- ]?build|later)\b/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+  {
+    pattern:
+      /\b(?:unlimited|endless|open[- ]?ended|ongoing|as\s+many\s+as\s+needed)\s+(?:revisions?|changes?|tweaks?|edits?|iterations?|feedback\s+rounds?)\b/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+  {
+    pattern:
+      /\b(?:keep\s+(?:tweaking|revising|iterating|changing)|until\s+(?:we(?:'re|\s+are)|i(?:'m|\s+am)|everyone\s+is|the\s+team\s+is)\s+(?:100%\s+)?(?:happy|satisfied|good\s+with\s+it))\b/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+  {
+    pattern:
+      /\b(?:co-?founder|cofounder|partner|boss|ceo|founder|investor(?:s)?|board|manager|director|stakeholder(?:s)?|leadership)\b[^.!?\n]{0,45}\b(?:will|can|wants?\s+to|needs?\s+to|is\s+going\s+to)\s+(?:review|check|look\s+(?:at|over)|give\s+feedback|weigh\s+in|suggest\s+changes)\b[^.!?\n]{0,60}\b(?:later|everything|once|after|tweak|change|changes|built|live|running|done|ready|end|flow)\b/gi,
+    riskHint: REVISION_TRAP_RISK_HINT,
+  },
+];
 
 const VAGUE_PATTERN_RULES: VaguePatternRule[] = [
   {
@@ -265,8 +319,65 @@ function escapeRegExp(str: string): string {
 }
 
 /**
+ * Checks whether an arbitrary text snippet contains post-build stakeholder review
+ * or open-ended/unlimited revision trap phrasing.
+ */
+export function hasRevisionTrap(text: string): boolean {
+  if (!text) return false;
+  for (const rule of REVISION_TRAP_RULES) {
+    const pattern = new RegExp(rule.pattern.source, 'gi');
+    if (pattern.test(text)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Deterministically scans indexed clauses for late-stage stakeholder review
+ * and unlimited revision phrasing with exact character offsets.
+ */
+export function scanRevisionTraps(clauses: IndexedClause[]): RevisionTrapHit[] {
+  const rawHits: RevisionTrapHit[] = [];
+
+  for (const clause of clauses) {
+    for (const rule of REVISION_TRAP_RULES) {
+      const pattern = new RegExp(rule.pattern.source, 'gi');
+      let match: RegExpExecArray | null;
+      while ((match = pattern.exec(clause.text)) !== null) {
+        const startOffset = clause.startOffset + match.index;
+        const endOffset = startOffset + match[0].length;
+        rawHits.push({
+          term: match[0],
+          clauseId: clause.id,
+          startOffset,
+          endOffset,
+          riskHint: rule.riskHint,
+        });
+      }
+    }
+  }
+
+  rawHits.sort((a, b) => {
+    if (a.startOffset !== b.startOffset) return a.startOffset - b.startOffset;
+    return b.endOffset - b.startOffset - (a.endOffset - a.startOffset);
+  });
+
+  const nonOverlapping: RevisionTrapHit[] = [];
+  let lastEnd = -1;
+  for (const hit of rawHits) {
+    if (hit.startOffset >= lastEnd) {
+      nonOverlapping.push(hit);
+      lastEnd = hit.endOffset;
+    }
+  }
+
+  return nonOverlapping;
+}
+
+/**
  * Deterministic regex pre-scanner that catches subjective adjectives,
- * vague urgency, open-ended scope, and conditional phrasing across clauses.
+ * vague urgency, open-ended scope, conditional phrasing, and revision traps across clauses.
  */
 export function scanVagueTerms(clauses: IndexedClause[]): VagueTermHit[] {
   const rawHits: VagueTermHit[] = [];
@@ -290,6 +401,17 @@ export function scanVagueTerms(clauses: IndexedClause[]): VagueTermHit[] {
         }
       }
     }
+  }
+
+  for (const trap of scanRevisionTraps(clauses)) {
+    rawHits.push({
+      term: trap.term,
+      clauseId: trap.clauseId,
+      startOffset: trap.startOffset,
+      endOffset: trap.endOffset,
+      category: 'ambiguous_scope',
+      riskHint: trap.riskHint,
+    });
   }
 
   // Sort by startOffset ascending, preferring longer matches when starts tie

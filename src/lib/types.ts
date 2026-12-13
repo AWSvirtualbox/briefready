@@ -90,9 +90,11 @@ export interface ClientQuestion {
 
 export interface AdversarialAuditAction {
   originalStatement: string;
-  action: 'kept' | 'demoted_to_unclear' | 'demoted_to_triage' | 'stripped';
+  action: 'kept' | 'trimmed' | 'demoted_to_unclear' | 'demoted_to_triage' | 'stripped';
   reason: string;
   clause_ids: number[];
+  /** Grounded replacement wording when Pass 2 trims Pass 1 extractor overreach */
+  revisedStatement?: string;
 }
 
 export interface ClarityScoreBreakdown {

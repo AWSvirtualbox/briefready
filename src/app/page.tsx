@@ -1,52 +1,41 @@
 'use client';
 
-import { useEffect, useState } from 'react';
-import {
-  AlertCircle,
-  AlertTriangle,
-  CheckCircle2,
-  Clock,
-  FileSearch,
-  HelpCircle,
-  Info,
-  ShieldCheck,
-} from 'lucide-react';
+import { useEffect, useMemo, useRef, useState } from 'react';
+import { RefreshCw, Undo2 } from 'lucide-react';
 import AuditInspectorModal from '@/components/AuditInspectorModal';
 import BucketSection from '@/components/BucketSection';
 import ClientQuestions from '@/components/ClientQuestions';
-import DeliverablesChecklist from '@/components/DeliverablesChecklist';
 import Header, { type CopyExportFormat } from '@/components/Header';
 import HitleTriageBar from '@/components/HitleTriageBar';
 import InputComposer from '@/components/InputComposer';
+import ProjectTypeMenu from '@/components/ProjectTypeMenu';
 import SourcePane, { type HighlightTone } from '@/components/SourcePane';
 import {
   copyToClipboard,
   formatBriefAsMarkdown,
   formatBriefAsPlainText,
+  formatConfirmedScopeAsList,
   formatQuestionsForEmail,
   formatQuestionsForWhatsApp,
 } from '@/lib/exporter';
 import { calculateClarityScore } from '@/lib/guardrail';
+import { inferPresetFromText } from '@/lib/inferPreset';
+import { PRESET_LIST } from '@/lib/presets';
 import type {
   BriefAnalysisResult,
   ClientQuestion,
-  DeliverableItem,
   ExtractedRequirement,
   PresetId,
   QuestionPriority,
 } from '@/lib/types';
+
+type WorkspaceTab = 'scope' | 'reply';
 
 interface TriageUndoRecord {
   reqId: string;
   decision: 'confirmed' | 'ask_client';
   statement: string;
   originalRequirement: ExtractedRequirement;
-  previousDeliverableStates: Array<{
-    id: string;
-    status: DeliverableItem['status'];
-    note?: string;
-  }>;
-  addedDeliverableId?: string;
   addedQuestionId?: string;
 }
 
@@ -54,25 +43,112 @@ interface PersistedWorkspaceState {
   version: 1;
   rawInput: string;
   presetId: PresetId;
+  isManualPreset?: boolean;
   result: BriefAnalysisResult | null;
   triageUndoStack: TriageUndoRecord[];
-  isComposerCollapsed: boolean;
+  includeSetupContent?: boolean;
+  includeDesignRefs?: boolean;
+  excludedQuestionIds?: string[];
   savedAt: string;
 }
 
+interface ToastNotice {
+  message: string;
+  undoLabel?: string;
+  onUndo?: () => void;
+}
+
 const WORKSPACE_STORAGE_KEY = 'briefready_workspace_v1';
+const DEFAULT_PRESET_ID: PresetId = 'general';
+
+function isValidPresetId(value: unknown): value is PresetId {
+  return (
+    typeof value === 'string' &&
+    PRESET_LIST.some((preset) => preset.id === value)
+  );
+}
+
+function getReadinessCopy(
+  score: number,
+  pendingCalls: number,
+  unresolvedMissing: number,
+  unclearCount: number
+) {
+  const verdict =
+    score >= 80
+      ? 'Ready to quote'
+      : score >= 50
+        ? 'Almost ready'
+        : 'High risk of scope creep';
+
+  const tone =
+    score >= 80
+      ? {
+          dot: 'bg-emerald-500',
+          bar: 'bg-emerald-500',
+          text: 'text-emerald-700 dark:text-emerald-400',
+        }
+      : score >= 50
+        ? {
+            dot: 'bg-amber-500',
+            bar: 'bg-amber-500',
+            text: 'text-amber-700 dark:text-amber-400',
+          }
+        : {
+            dot: 'bg-rose-500',
+            bar: 'bg-rose-500',
+            text: 'text-rose-700 dark:text-rose-400',
+          };
+
+  const parts: string[] = [];
+  if (pendingCalls > 0) {
+    parts.push(
+      `${pendingCalls} ${pendingCalls === 1 ? 'item' : 'items'} needing your call`
+    );
+  }
+  if (unresolvedMissing > 0) {
+    parts.push(
+      `${unresolvedMissing} missing ${unresolvedMissing === 1 ? 'detail' : 'details'}`
+    );
+  }
+  if (unclearCount > 0) {
+    parts.push(
+      `${unclearCount} vague ${unclearCount === 1 ? 'request' : 'requests'}`
+    );
+  }
+
+  const summary =
+    parts.length === 0
+      ? 'Core scope is clear — ready to send your quote.'
+      : `${parts.join(' · ')} before quoting.`;
+
+  return { verdict, tone, summary };
+}
 
 export default function HomePage() {
   const [rawInput, setRawInput] = useState('');
-  const [presetId, setPresetId] = useState<PresetId>('marketing_site');
+  const [presetId, setPresetId] = useState<PresetId>(DEFAULT_PRESET_ID);
+  const [isManualPreset, setIsManualPreset] = useState(false);
   const [result, setResult] = useState<BriefAnalysisResult | null>(null);
   const [isAnalyzing, setIsAnalyzing] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
-  const [isComposerCollapsed, setIsComposerCollapsed] = useState(false);
   const [hasHydratedStorage, setHasHydratedStorage] = useState(false);
 
-  // Mobile split-screen tab switcher
+  // 2-Tab workspace navigation
+  const [activeTab, setActiveTab] = useState<WorkspaceTab>('scope');
   const [mobileTab, setMobileTab] = useState<'source' | 'review'>('review');
+
+  // Lifted Client Reply priority toggles & exclusions (keeps Tab 2 and Header Export synced)
+  const [includeSetupContent, setIncludeSetupContent] = useState(false);
+  const [includeDesignRefs, setIncludeDesignRefs] = useState(false);
+  const [excludedQuestionIds, setExcludedQuestionIds] = useState<string[]>([]);
+
+  // Refs to prevent stale closures & hydration race conditions
+  const rawInputRef = useRef('');
+  const presetIdRef = useRef<PresetId>(DEFAULT_PRESET_ID);
+  const hasUserEditedRef = useRef(false);
+  const analysisRequestIdRef = useRef(0);
+  const toastTimerRef = useRef<number | null>(null);
 
   // Evidence-anchor spotlight state
   const [activeClauseIds, setActiveClauseIds] = useState<number[]>([]);
@@ -80,36 +156,105 @@ export default function HomePage() {
     useState<HighlightTone>('neutral');
   const [highlightNonce, setHighlightNonce] = useState(0);
 
-  // Lossless per-item HITL triage Undo stack
-  const [triageUndoStack, setTriageUndoStack] = useState<TriageUndoRecord[]>([]);
+  // Lossless per-item triage Undo stack
+  const [triageUndoStack, setTriageUndoStack] = useState<TriageUndoRecord[]>(
+    []
+  );
 
-  // Stage 6: Audit Inspector Modal + Toast feedback
+  // Verification modal + floating toast
   const [isAuditModalOpen, setIsAuditModalOpen] = useState(false);
-  const [noticeMessage, setNoticeMessage] = useState<string | null>(null);
+  const [toast, setToast] = useState<ToastNotice | null>(null);
 
-  const showTemporaryNotice = (message: string) => {
-    setNoticeMessage(message);
-    window.setTimeout(() => {
-      setNoticeMessage((current) => (current === message ? null : current));
-    }, 3000);
+  const showToast = (nextToast: ToastNotice, durationMs = 3500) => {
+    if (toastTimerRef.current !== null) {
+      window.clearTimeout(toastTimerRef.current);
+    }
+    setToast(nextToast);
+    toastTimerRef.current = window.setTimeout(() => {
+      setToast(null);
+      toastTimerRef.current = null;
+    }, durationMs);
   };
 
-  // --- Stage 6: Hydrate from localStorage on mount (deferred to avoid synchronous setState in effect) ---
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) {
+        window.clearTimeout(toastTimerRef.current);
+      }
+    };
+  }, []);
+
+  // Hydrate from localStorage on mount (backwards-compatible with older sessions containing deliverables)
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
+        if (hasUserEditedRef.current) return;
         const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
         if (stored) {
           const parsed = JSON.parse(stored) as Partial<PersistedWorkspaceState>;
           if (parsed.version === 1) {
-            if (typeof parsed.rawInput === 'string') setRawInput(parsed.rawInput);
-            if (parsed.presetId) setPresetId(parsed.presetId);
-            if (parsed.result) setResult(parsed.result);
-            if (Array.isArray(parsed.triageUndoStack)) {
-              setTriageUndoStack(parsed.triageUndoStack);
+            const hydratedRawInput =
+              typeof parsed.rawInput === 'string' ? parsed.rawInput : '';
+            const savedResult = parsed.result ?? null;
+            const savedResultPresetId =
+              savedResult && isValidPresetId(savedResult.presetId)
+                ? savedResult.presetId
+                : null;
+            const savedDraftPresetId = isValidPresetId(parsed.presetId)
+              ? parsed.presetId
+              : null;
+
+            const hydratedPresetId: PresetId =
+              savedResultPresetId ?? savedDraftPresetId ?? DEFAULT_PRESET_ID;
+
+            rawInputRef.current = hydratedRawInput;
+            presetIdRef.current = hydratedPresetId;
+
+            if (typeof parsed.rawInput === 'string') {
+              setRawInput(hydratedRawInput);
             }
-            if (typeof parsed.isComposerCollapsed === 'boolean') {
-              setIsComposerCollapsed(parsed.isComposerCollapsed);
+            setPresetId(hydratedPresetId);
+            if (typeof parsed.isManualPreset === 'boolean') {
+              setIsManualPreset(parsed.isManualPreset);
+            }
+            if (savedResult) {
+              setResult({
+                ...savedResult,
+                presetId: hydratedPresetId,
+                deliverables: Array.isArray(savedResult.deliverables)
+                  ? savedResult.deliverables
+                  : [],
+              });
+            }
+            if (Array.isArray(parsed.triageUndoStack)) {
+              const safeStack: TriageUndoRecord[] = parsed.triageUndoStack
+                .filter(
+                  (item): item is TriageUndoRecord =>
+                    Boolean(item) &&
+                    typeof item.reqId === 'string' &&
+                    Boolean(item.originalRequirement)
+                )
+                .map((item) => ({
+                  reqId: item.reqId,
+                  decision: item.decision,
+                  statement: item.statement,
+                  originalRequirement: item.originalRequirement,
+                  addedQuestionId: item.addedQuestionId,
+                }));
+              setTriageUndoStack(safeStack);
+            }
+            if (typeof parsed.includeSetupContent === 'boolean') {
+              setIncludeSetupContent(parsed.includeSetupContent);
+            }
+            if (typeof parsed.includeDesignRefs === 'boolean') {
+              setIncludeDesignRefs(parsed.includeDesignRefs);
+            }
+            if (Array.isArray(parsed.excludedQuestionIds)) {
+              setExcludedQuestionIds(
+                parsed.excludedQuestionIds.filter(
+                  (id): id is string => typeof id === 'string'
+                )
+              );
             }
           }
         }
@@ -123,7 +268,7 @@ export default function HomePage() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // --- Stage 6: Auto-save workspace state to localStorage ---
+  // Auto-save workspace state to localStorage
   useEffect(() => {
     if (!hasHydratedStorage) return;
 
@@ -137,9 +282,12 @@ export default function HomePage() {
         version: 1,
         rawInput,
         presetId,
+        isManualPreset,
         result,
         triageUndoStack,
-        isComposerCollapsed,
+        includeSetupContent,
+        includeDesignRefs,
+        excludedQuestionIds,
         savedAt: new Date().toISOString(),
       };
       window.localStorage.setItem(
@@ -153,19 +301,105 @@ export default function HomePage() {
     hasHydratedStorage,
     rawInput,
     presetId,
+    isManualPreset,
     result,
     triageUndoStack,
-    isComposerCollapsed,
+    includeSetupContent,
+    includeDesignRefs,
+    excludedQuestionIds,
   ]);
 
-  const handleAnalyze = async () => {
-    const trimmed = rawInput.trim();
-    if (!trimmed) {
+  // Global keyboard shortcuts in Workspace Mode (1/2 tabs, Esc clear highlight)
+  useEffect(() => {
+    if (!result || isAnalyzing) return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      const isTyping =
+        target &&
+        (target.tagName === 'INPUT' ||
+          target.tagName === 'TEXTAREA' ||
+          target.tagName === 'SELECT' ||
+          target.isContentEditable);
+
+      if (isTyping || e.metaKey || e.ctrlKey || e.altKey) return;
+
+      if (e.key === '1') {
+        setActiveTab('scope');
+      } else if (e.key === '2') {
+        setActiveTab('reply');
+      } else if (e.key === 'Escape' && !isAuditModalOpen) {
+        setActiveClauseIds([]);
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    return () => window.removeEventListener('keydown', handleKeyDown);
+  }, [result, isAnalyzing, isAuditModalOpen]);
+
+  const activeClientQuestions = useMemo(() => {
+    if (!result) return [];
+    const excludedSet = new Set(excludedQuestionIds);
+    return result.questions.filter(
+      (q) =>
+        (q.priority === 'P1' ||
+          (q.priority === 'P2' && includeSetupContent) ||
+          (q.priority === 'P3' && includeDesignRefs)) &&
+        !excludedSet.has(q.id)
+    );
+  }, [result, includeSetupContent, includeDesignRefs, excludedQuestionIds]);
+
+  const handleRawInputChange = (nextRawInput: string) => {
+    hasUserEditedRef.current = true;
+    rawInputRef.current = nextRawInput;
+    setRawInput(nextRawInput);
+    if (errorMessage) {
+      setErrorMessage(null);
+    }
+  };
+
+  const handleSelectSample = (
+    samplePresetId: PresetId,
+    sampleRawText: string
+  ) => {
+    const nextPresetId = isValidPresetId(samplePresetId)
+      ? samplePresetId
+      : DEFAULT_PRESET_ID;
+    hasUserEditedRef.current = true;
+    presetIdRef.current = nextPresetId;
+    rawInputRef.current = sampleRawText;
+    setPresetId(nextPresetId);
+    setIsManualPreset(false);
+    setRawInput(sampleRawText);
+    setErrorMessage(null);
+  };
+
+  const runAnalysis = async (
+    overrideRawInput?: string,
+    overridePresetId?: PresetId,
+    manualOverride = false
+  ) => {
+    const sourceText = (overrideRawInput ?? rawInputRef.current).trim();
+    if (!sourceText) {
       setErrorMessage(
-        'Please paste a client request or choose one of the sample briefs first.'
+        'Paste a client message or try one of the examples first.'
       );
       return;
     }
+
+    const requestedPresetId =
+      overridePresetId && isValidPresetId(overridePresetId)
+        ? overridePresetId
+        : inferPresetFromText(sourceText);
+
+    hasUserEditedRef.current = true;
+    rawInputRef.current = sourceText;
+    presetIdRef.current = requestedPresetId;
+    setRawInput(sourceText);
+    setPresetId(requestedPresetId);
+    setIsManualPreset(manualOverride);
+
+    const requestId = ++analysisRequestIdRef.current;
 
     setErrorMessage(null);
     setIsAnalyzing(true);
@@ -175,51 +409,128 @@ export default function HomePage() {
       const response = await fetch('/api/analyze', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ rawInput: trimmed, presetId }),
+        body: JSON.stringify({
+          rawInput: sourceText,
+          presetId: requestedPresetId,
+        }),
       });
 
       const data = await response.json();
+
+      if (requestId !== analysisRequestIdRef.current) {
+        return;
+      }
 
       if (!response.ok) {
         setErrorMessage(
           typeof data?.error === 'string'
             ? data.error
-            : `Analysis failed with status ${response.status}. Please try again.`
+            : `Something went wrong (${response.status}). Please try again.`
         );
         return;
       }
 
-      setResult(data as BriefAnalysisResult);
+      const analyzed = data as BriefAnalysisResult;
+      const resolvedPresetId = isValidPresetId(analyzed.presetId)
+        ? analyzed.presetId
+        : requestedPresetId;
+
+      presetIdRef.current = resolvedPresetId;
+      setPresetId(resolvedPresetId);
+      setResult({
+        ...analyzed,
+        presetId: resolvedPresetId,
+        deliverables: Array.isArray(analyzed.deliverables)
+          ? analyzed.deliverables
+          : [],
+      });
       setTriageUndoStack([]);
-      setIsComposerCollapsed(true);
+      setIncludeSetupContent(false);
+      setIncludeDesignRefs(false);
+      setExcludedQuestionIds([]);
+      setActiveTab('scope');
       setMobileTab('review');
     } catch {
+      if (requestId !== analysisRequestIdRef.current) {
+        return;
+      }
       setErrorMessage(
-        'Could not reach /api/analyze. Check that your local dev server is running and try again.'
+        'Could not reach the analysis service. Check your connection or local server and try again.'
       );
     } finally {
-      setIsAnalyzing(false);
+      if (requestId === analysisRequestIdRef.current) {
+        setIsAnalyzing(false);
+      }
     }
   };
 
-  const handleClearLocalData = () => {
+  const handleStartNewBrief = () => {
+    const previousSnapshot = {
+      rawInput: rawInputRef.current,
+      presetId: presetIdRef.current,
+      isManualPreset,
+      result,
+      triageUndoStack,
+      activeTab,
+      includeSetupContent,
+      includeDesignRefs,
+      excludedQuestionIds,
+    };
+
+    hasUserEditedRef.current = true;
+    analysisRequestIdRef.current += 1;
+
     try {
       window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
     } catch {
       // Ignore storage errors
     }
+
+    rawInputRef.current = '';
+    presetIdRef.current = DEFAULT_PRESET_ID;
     setResult(null);
     setRawInput('');
+    setPresetId(DEFAULT_PRESET_ID);
+    setIsManualPreset(false);
+    setIsAnalyzing(false);
     setErrorMessage(null);
-    setIsComposerCollapsed(false);
     setActiveClauseIds([]);
     setTriageUndoStack([]);
+    setIncludeSetupContent(false);
+    setIncludeDesignRefs(false);
+    setExcludedQuestionIds([]);
     setIsAuditModalOpen(false);
+    setActiveTab('scope');
     setMobileTab('review');
-    showTemporaryNotice('Local draft cleared from this browser.');
+
+    if (previousSnapshot.result) {
+      showToast(
+        {
+          message: 'Started a fresh brief',
+          undoLabel: 'Undo',
+          onUndo: () => {
+            rawInputRef.current = previousSnapshot.rawInput;
+            presetIdRef.current = previousSnapshot.presetId;
+            setRawInput(previousSnapshot.rawInput);
+            setPresetId(previousSnapshot.presetId);
+            setIsManualPreset(previousSnapshot.isManualPreset);
+            setResult(previousSnapshot.result);
+            setTriageUndoStack(previousSnapshot.triageUndoStack);
+            setActiveTab(previousSnapshot.activeTab);
+            setIncludeSetupContent(previousSnapshot.includeSetupContent);
+            setIncludeDesignRefs(previousSnapshot.includeDesignRefs);
+            setExcludedQuestionIds(previousSnapshot.excludedQuestionIds);
+            setToast(null);
+          },
+        },
+        6000
+      );
+    }
   };
 
-  const handleCopyExport = async (format: CopyExportFormat): Promise<boolean> => {
+  const handleCopyExport = async (
+    format: CopyExportFormat
+  ): Promise<boolean> => {
     if (!result) return false;
 
     let text = '';
@@ -227,21 +538,24 @@ export default function HomePage() {
 
     if (format === 'markdown') {
       text = formatBriefAsMarkdown(result);
-      label = 'Markdown brief copied to clipboard.';
+      label = 'Markdown brief copied';
     } else if (format === 'plaintext') {
       text = formatBriefAsPlainText(result);
-      label = 'Plain-text brief copied to clipboard.';
+      label = 'Plain-text brief copied';
+    } else if (format === 'confirmed_scope') {
+      text = formatConfirmedScopeAsList(result.requirements);
+      label = 'Confirmed scope copied';
     } else if (format === 'whatsapp') {
-      text = formatQuestionsForWhatsApp(result.questions, result.presetId);
-      label = 'WhatsApp client questions copied to clipboard.';
+      text = formatQuestionsForWhatsApp(activeClientQuestions, result.presetId);
+      label = 'WhatsApp reply copied';
     } else {
-      text = formatQuestionsForEmail(result.questions, result.presetId);
-      label = 'Email client questions copied to clipboard.';
+      text = formatQuestionsForEmail(activeClientQuestions, result.presetId);
+      label = 'Email reply copied';
     }
 
     const ok = await copyToClipboard(text);
     if (ok) {
-      showTemporaryNotice(label);
+      showToast({ message: label });
     }
     return ok;
   };
@@ -269,7 +583,43 @@ export default function HomePage() {
     setHighlightNonce((n) => n + 1);
   };
 
-  // --- HITL Triage Mutations + Live Clarity Recalculation ---
+  // --- Triage Mutations + Live Clarity Recalculation ---
+
+  const restoreTriageRecord = (record: TriageUndoRecord) => {
+    setResult((curr) => {
+      if (!curr) return curr;
+      const restoredReqs = curr.requirements.map((req) =>
+        req.id === record.reqId ? record.originalRequirement : req
+      );
+      const restoredQs = curr.questions.filter(
+        (q) =>
+          q.id !== record.addedQuestionId && q.fromTriageId !== record.reqId
+      );
+      const restoredClarity = calculateClarityScore(
+        restoredReqs,
+        curr.missingDecisions,
+        curr.presetId
+      );
+
+      return {
+        ...curr,
+        requirements: restoredReqs,
+        questions: restoredQs,
+        clarity: restoredClarity,
+      };
+    });
+
+    setTriageUndoStack((prev) =>
+      prev.filter((item) => item.reqId !== record.reqId)
+    );
+    setToast(null);
+  };
+
+  const handleUndoTriage = (reqId: string) => {
+    const record = triageUndoStack.find((item) => item.reqId === reqId);
+    if (!record) return;
+    restoreTriageRecord(record);
+  };
 
   const handleTriageDecision = (
     reqId: string,
@@ -291,49 +641,6 @@ export default function HomePage() {
       }
     );
 
-    const previousDeliverableStates: TriageUndoRecord['previousDeliverableStates'] =
-      [];
-    let addedDeliverableId: string | undefined;
-    let nextDeliverables: DeliverableItem[] = result.deliverables;
-
-    if (decision === 'confirmed') {
-      const matchingPendingDeliverables = result.deliverables.filter(
-        (d) =>
-          d.status === 'To be confirmed' &&
-          d.clause_ids.some((cid) => targetReq.clause_ids.includes(cid))
-      );
-
-      if (matchingPendingDeliverables.length > 0) {
-        const matchIds = new Set(matchingPendingDeliverables.map((d) => d.id));
-        nextDeliverables = result.deliverables.map((d) => {
-          if (!matchIds.has(d.id)) return d;
-          previousDeliverableStates.push({
-            id: d.id,
-            status: d.status,
-            note: d.note,
-          });
-          return {
-            ...d,
-            status: 'Confirmed',
-            note: 'Confirmed in scope via HITL triage.',
-          };
-        });
-      } else {
-        addedDeliverableId = `deliv-triage-${targetReq.id}`;
-        nextDeliverables = [
-          ...result.deliverables,
-          {
-            id: addedDeliverableId,
-            title: targetReq.statement,
-            status: 'Confirmed',
-            completed: false,
-            clause_ids: [...targetReq.clause_ids],
-            note: 'Added from HITL triage confirmation.',
-          },
-        ];
-      }
-    }
-
     let addedQuestionId: string | undefined;
     let nextQuestions: ClientQuestion[] = result.questions;
 
@@ -343,12 +650,12 @@ export default function HomePage() {
       );
       if (!alreadyExists) {
         addedQuestionId = `q-triage-${reqId}`;
-        const cleanStatement = targetReq.statement.replace(/\.$/, '');
+        const cleanStatement = targetReq.statement.replace(/[.!?]+$/, '');
         const newQuestion: ClientQuestion = {
           id: addedQuestionId,
           priority: 'P1',
           categoryLabel: 'Scope & Deadline',
-          question: `Please clarify scope for "${cleanStatement}" — should this be included in Phase 1 or deferred to a later phase?`,
+          question: `Do you want to include "${cleanStatement}" now, or save it for later?`,
           sourceRef: targetReq.clause_ids.map((cid) => `[C${cid}]`).join(', '),
           fromTriageId: reqId,
         };
@@ -362,75 +669,40 @@ export default function HomePage() {
       result.presetId
     );
 
+    const record: TriageUndoRecord = {
+      reqId,
+      decision,
+      statement: targetReq.statement,
+      originalRequirement: targetReq,
+      addedQuestionId,
+    };
+
     setResult({
       ...result,
       requirements: nextRequirements,
-      deliverables: nextDeliverables,
       questions: nextQuestions,
       clarity: nextClarity,
     });
 
     setTriageUndoStack((prev) => [
-      {
-        reqId,
-        decision,
-        statement: targetReq.statement,
-        originalRequirement: targetReq,
-        previousDeliverableStates,
-        addedDeliverableId,
-        addedQuestionId,
-      },
+      record,
       ...prev.filter((item) => item.reqId !== reqId),
     ]);
+
+    showToast(
+      {
+        message:
+          decision === 'confirmed'
+            ? 'Included in scope'
+            : 'Added to Client Reply',
+        undoLabel: 'Undo',
+        onUndo: () => restoreTriageRecord(record),
+      },
+      5000
+    );
   };
 
-  const handleUndoTriage = (reqId: string) => {
-    if (!result) return;
-    const record = triageUndoStack.find((item) => item.reqId === reqId);
-    if (!record) return;
-
-    const nextRequirements = result.requirements.map((req) =>
-      req.id === reqId ? record.originalRequirement : req
-    );
-
-    const prevDeliverableMap = new Map(
-      record.previousDeliverableStates.map((d) => [d.id, d])
-    );
-
-    const nextDeliverables = result.deliverables
-      .filter((d) => d.id !== record.addedDeliverableId)
-      .map((d) => {
-        const snapshot = prevDeliverableMap.get(d.id);
-        if (!snapshot) return d;
-        return {
-          ...d,
-          status: snapshot.status,
-          note: snapshot.note,
-        };
-      });
-
-    const nextQuestions = result.questions.filter(
-      (q) => q.id !== record.addedQuestionId && q.fromTriageId !== reqId
-    );
-
-    const nextClarity = calculateClarityScore(
-      nextRequirements,
-      result.missingDecisions,
-      result.presetId
-    );
-
-    setResult({
-      ...result,
-      requirements: nextRequirements,
-      deliverables: nextDeliverables,
-      questions: nextQuestions,
-      clarity: nextClarity,
-    });
-
-    setTriageUndoStack((prev) => prev.filter((item) => item.reqId !== reqId));
-  };
-
-  // --- Missing Decisions Inline Resolution + Live Clarity Recalculation ---
+  // --- Missing Decisions Inline Resolution ---
 
   const handleUpdateMissingDecision = (
     decisionId: string,
@@ -458,70 +730,40 @@ export default function HomePage() {
     });
   };
 
-  // --- Deliverables Checklist Mutations ---
+  // --- Client Questions Mutations & Priority-Group Sync ---
 
-  const handleToggleDeliverableComplete = (id: string) => {
-    if (!result) return;
-    setResult({
-      ...result,
-      deliverables: result.deliverables.map((d) =>
-        d.id === id ? { ...d, completed: !d.completed } : d
-      ),
-    });
-  };
+  const handleToggleQuestionIncluded = (question: ClientQuestion) => {
+    const isGroupEnabled =
+      question.priority === 'P1' ||
+      (question.priority === 'P2' && includeSetupContent) ||
+      (question.priority === 'P3' && includeDesignRefs);
 
-  const handleUpdateDeliverable = (
-    id: string,
-    updates: {
-      title: string;
-      status: DeliverableItem['status'];
-      note?: string;
+    if (!isGroupEnabled) {
+      if (question.priority === 'P2') setIncludeSetupContent(true);
+      if (question.priority === 'P3') setIncludeDesignRefs(true);
+      setExcludedQuestionIds((prev) => prev.filter((id) => id !== question.id));
+      return;
     }
-  ) => {
-    if (!result) return;
-    setResult({
-      ...result,
-      deliverables: result.deliverables.map((d) =>
-        d.id === id ? { ...d, ...updates } : d
-      ),
-    });
-  };
 
-  const handleAddDeliverable = (item: {
-    title: string;
-    status: DeliverableItem['status'];
-    note?: string;
-  }) => {
-    if (!result) return;
-    const customDeliverable: DeliverableItem = {
-      id: `deliv-custom-${Date.now()}`,
-      title: item.title,
-      status: item.status,
-      completed: false,
-      clause_ids: [],
-      note: item.note,
-    };
-    setResult({
-      ...result,
-      deliverables: [...result.deliverables, customDeliverable],
-    });
+    setExcludedQuestionIds((prev) =>
+      prev.includes(question.id)
+        ? prev.filter((id) => id !== question.id)
+        : [...prev, question.id]
+    );
   };
-
-  const handleDeleteDeliverable = (id: string) => {
-    if (!result) return;
-    setResult({
-      ...result,
-      deliverables: result.deliverables.filter((d) => d.id !== id),
-    });
-  };
-
-  // --- Stage 6: Client Questions Mutations ---
 
   const handleUpdateQuestion = (
     id: string,
     updates: { question: string; priority: QuestionPriority }
   ) => {
     if (!result) return;
+    const prevQuestion = result.questions.find((q) => q.id === id);
+
+    if (prevQuestion && prevQuestion.priority !== updates.priority) {
+      if (updates.priority === 'P2') setIncludeSetupContent(true);
+      if (updates.priority === 'P3') setIncludeDesignRefs(true);
+    }
+
     setResult({
       ...result,
       questions: result.questions.map((q) =>
@@ -532,6 +774,7 @@ export default function HomePage() {
 
   const handleDeleteQuestion = (id: string) => {
     if (!result) return;
+    setExcludedQuestionIds((prev) => prev.filter((item) => item !== id));
     setResult({
       ...result,
       questions: result.questions.filter((q) => q.id !== id),
@@ -550,6 +793,13 @@ export default function HomePage() {
           ? 'Content & Ownership'
           : 'Design & Polish';
 
+    // Auto-enable matching priority toggle so custom P2/P3 questions appear immediately in the preview
+    if (item.priority === 'P2') {
+      setIncludeSetupContent(true);
+    } else if (item.priority === 'P3') {
+      setIncludeDesignRefs(true);
+    }
+
     const customQuestion: ClientQuestion = {
       id: `q-custom-${Date.now()}`,
       priority: item.priority,
@@ -564,7 +814,7 @@ export default function HomePage() {
     });
   };
 
-  // Derived counts
+  // Derived workspace counts
   const confirmedCount = result
     ? result.requirements.filter((r) => r.status === 'Confirmed').length
     : 0;
@@ -577,291 +827,357 @@ export default function HomePage() {
   const unresolvedMissingCount = result
     ? result.missingDecisions.filter((m) => !m.isResolved).length
     : 0;
+  const openAttentionCount =
+    pendingTriageItems.length + unresolvedMissingCount + unclearCount;
 
-  const hasLocalData = Boolean(result) || rawInput.trim().length > 0;
+  const suggestedPresetId: PresetId = result
+    ? inferPresetFromText(result.rawInput)
+    : DEFAULT_PRESET_ID;
+  const isAutoSelectedPreset =
+    Boolean(result) &&
+    !isManualPreset &&
+    result?.presetId === suggestedPresetId;
+
+  const readiness = result
+    ? getReadinessCopy(
+        result.clarity.score,
+        pendingTriageItems.length,
+        unresolvedMissingCount,
+        unclearCount
+      )
+    : null;
+
+  const showWorkspace = Boolean(result) && !isAnalyzing;
 
   return (
-    <div className="flex min-h-screen flex-col bg-slate-50 dark:bg-slate-950">
+    <div className="flex min-h-screen flex-col bg-zinc-50 dark:bg-zinc-950">
       <Header
-        presetId={presetId}
-        onPresetChange={setPresetId}
-        clarity={result ? result.clarity : null}
         hasResult={Boolean(result)}
-        hasLocalData={hasLocalData}
         isAnalyzing={isAnalyzing}
-        onClearLocalData={handleClearLocalData}
-        onOpenAudit={() => setIsAuditModalOpen(true)}
+        onClearLocalData={handleStartNewBrief}
         onCopyExport={handleCopyExport}
+        showConfirmedScopeExport={confirmedCount > 0}
       />
 
-      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col gap-5 px-4 py-5 sm:px-6">
-        {/* Feedback Toast */}
-        {noticeMessage && (
-          <div
-            role="status"
-            className="flex items-center gap-2 rounded-lg border border-blue-200 bg-blue-50 px-4 py-2.5 text-xs font-medium text-blue-900 dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-blue-200"
-          >
-            <Info className="h-4 w-4 shrink-0" aria-hidden="true" />
-            <span>{noticeMessage}</span>
-          </div>
-        )}
-
-        {/* Input Composer (Expanded initially, collapsible once analyzed) */}
-        <InputComposer
-          rawInput={rawInput}
-          onRawInputChange={setRawInput}
-          presetId={presetId}
-          onPresetChange={setPresetId}
-          isAnalyzing={isAnalyzing}
-          hasResult={Boolean(result)}
-          isCollapsed={isComposerCollapsed}
-          onToggleCollapse={() => setIsComposerCollapsed((prev) => !prev)}
-          onAnalyze={handleAnalyze}
-          errorMessage={errorMessage}
-        />
-
-        {/* Honest Mode / Warning Banner */}
-        {result &&
-          (result.meta.mode === 'offline_fallback' || result.meta.warning) && (
-            <div
-              role="status"
-              className="flex items-start gap-2.5 rounded-xl border border-amber-200 bg-amber-50 px-4 py-3 text-xs text-amber-950 dark:border-amber-800/70 dark:bg-amber-950/40 dark:text-amber-200"
-            >
-              <AlertTriangle
-                className="mt-0.5 h-4 w-4 shrink-0 text-amber-700 dark:text-amber-400"
-                aria-hidden="true"
-              />
-              <div>
-                <p className="font-semibold">
-                  {result.meta.mode === 'offline_fallback'
-                    ? 'Offline Guardrail Mode Active'
-                    : 'Analysis Notice'}
-                </p>
-                <p className="mt-0.5 text-amber-900/90 dark:text-amber-200/90">
-                  {result.meta.warning ||
-                    'Live AI was unavailable, so BriefReady ran deterministic clause indexing and 5-Pillar Guardrail checks locally.'}
-                </p>
-              </div>
-            </div>
-          )}
-
-        {/* Split-Screen Workspace when Result Exists */}
-        {result ? (
-          <div className="space-y-4">
-            {/* Mobile Tab Switcher */}
-            <div
-              role="tablist"
-              aria-label="Workspace view"
-              className="grid grid-cols-2 rounded-lg border border-slate-200 bg-white p-1 lg:hidden dark:border-slate-800 dark:bg-slate-900"
-            >
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mobileTab === 'source'}
-                onClick={() => setMobileTab('source')}
-                className={`rounded-md px-3 py-2 text-xs font-semibold transition ${
-                  mobileTab === 'source'
-                    ? 'bg-slate-900 text-white dark:bg-blue-600'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                }`}
-              >
-                Original Request ({result.clauses.length})
-              </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={mobileTab === 'review'}
-                onClick={() => setMobileTab('review')}
-                className={`rounded-md px-3 py-2 text-xs font-semibold transition ${
-                  mobileTab === 'review'
-                    ? 'bg-slate-900 text-white dark:bg-blue-600'
-                    : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
-                }`}
-              >
-                Brief Review ({result.requirements.length})
-              </button>
-            </div>
-
-            {/* Desktop 12-Col Split-Screen */}
-            <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
-              {/* Left Pane: Sticky Scrollable SourcePane (5 cols) */}
-              <div
-                className={`lg:col-span-5 ${
-                  mobileTab === 'source' ? 'block' : 'hidden lg:block'
-                }`}
-              >
-                <SourcePane
-                  clauses={result.clauses}
-                  vagueHits={result.vagueHits}
-                  requirements={result.requirements}
-                  activeClauseIds={activeClauseIds}
-                  activeHighlightTone={activeHighlightTone}
-                  highlightNonce={highlightNonce}
-                  onSelectClause={handleSelectSourceClause}
-                  onClearSelection={() => setActiveClauseIds([])}
-                />
-              </div>
-
-              {/* Right Pane: Interactive Brief Review (7 cols) */}
-              <section
-                aria-label="Brief review workspace"
-                className={`space-y-4 lg:col-span-7 ${
-                  mobileTab === 'review' ? 'block' : 'hidden lg:block'
-                }`}
-              >
-                {/* Run Metadata Strip with Quick Audit Trace Trigger */}
-                <div className="flex flex-wrap items-center justify-between gap-2 rounded-xl border border-slate-200 bg-white px-4 py-3 text-xs shadow-xs dark:border-slate-800 dark:bg-slate-900">
-                  <div className="flex flex-wrap items-center gap-2 text-slate-600 dark:text-slate-300">
-                    <span className="inline-flex items-center gap-1 rounded bg-slate-100 px-2 py-0.5 font-mono font-semibold text-slate-800 dark:bg-slate-800 dark:text-slate-200">
-                      {result.meta.mode}
-                    </span>
-                    <span className="font-mono text-slate-500 dark:text-slate-400">
-                      {result.meta.modelUsed}
-                    </span>
-                    <span className="inline-flex items-center gap-1 font-mono text-slate-500 dark:text-slate-400">
-                      <Clock className="h-3.5 w-3.5" aria-hidden="true" />
-                      {(result.meta.latencyMs / 1000).toFixed(1)}s
-                    </span>
-                  </div>
-
-                  <button
-                    type="button"
-                    onClick={() => setIsAuditModalOpen(true)}
-                    className="inline-flex items-center gap-1.5 rounded-md border border-blue-200 bg-blue-50 px-2.5 py-1 text-[11px] font-semibold text-blue-800 transition hover:bg-blue-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30 dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-blue-300 dark:hover:bg-blue-900/60"
-                  >
-                    <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" />
-                    <span>
-                      Inspect Audit Trace ({result.auditLog.length} checks)
-                    </span>
-                  </button>
-                </div>
-
-                {/* Live Metric Summary Cards (Color + Icon + Text) */}
-                <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
-                  <div className="rounded-xl border border-emerald-200 bg-white p-3 dark:border-emerald-900/60 dark:bg-slate-900">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-emerald-700 dark:text-emerald-400">
-                      <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Confirmed</span>
-                    </div>
-                    <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                      {confirmedCount}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-amber-200 bg-white p-3 dark:border-amber-900/60 dark:bg-slate-900">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-amber-800 dark:text-amber-400">
-                      <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Unclear</span>
-                    </div>
-                    <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                      {unclearCount}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-purple-200 bg-white p-3 dark:border-purple-900/60 dark:bg-slate-900">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-purple-800 dark:text-purple-400">
-                      <HelpCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Needs Call</span>
-                    </div>
-                    <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                      {pendingTriageItems.length}
-                    </p>
-                  </div>
-
-                  <div className="rounded-xl border border-rose-200 bg-white p-3 dark:border-rose-900/60 dark:bg-slate-900">
-                    <div className="flex items-center gap-1.5 text-xs font-semibold text-rose-700 dark:text-rose-400">
-                      <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />
-                      <span>Unresolved</span>
-                    </div>
-                    <p className="mt-1 text-2xl font-bold text-slate-900 dark:text-white">
-                      {unresolvedMissingCount}
-                    </p>
-                  </div>
-                </div>
-
-                {/* HITL Triage Top Bar */}
-                <HitleTriageBar
-                  pendingItems={pendingTriageItems}
-                  historyItems={triageUndoStack.map((item) => ({
-                    reqId: item.reqId,
-                    decision: item.decision,
-                    statement: item.statement,
-                  }))}
-                  activeClauseIds={activeClauseIds}
-                  onConfirmItem={(reqId) =>
-                    handleTriageDecision(reqId, 'confirmed')
-                  }
-                  onAskClientItem={(reqId) =>
-                    handleTriageDecision(reqId, 'ask_client')
-                  }
-                  onUndoItem={handleUndoTriage}
-                  onSpotlightClauses={handleSpotlightClauses}
-                />
-
-                {/* Confirmed, Unclear & Inline-Editable Missing Decisions */}
-                <BucketSection
-                  requirements={result.requirements}
-                  missingDecisions={result.missingDecisions}
-                  activeClauseIds={activeClauseIds}
-                  onSpotlightClauses={handleSpotlightClauses}
-                  onUpdateMissingDecision={handleUpdateMissingDecision}
-                />
-
-                {/* Editable Deliverables Checklist */}
-                <DeliverablesChecklist
-                  deliverables={result.deliverables}
-                  activeClauseIds={activeClauseIds}
-                  onSpotlightClauses={handleSpotlightClauses}
-                  onToggleComplete={handleToggleDeliverableComplete}
-                  onUpdateDeliverable={handleUpdateDeliverable}
-                  onAddDeliverable={handleAddDeliverable}
-                  onDeleteDeliverable={handleDeleteDeliverable}
-                />
-
-                {/* Stage 6: Copy-Ready Client Questions (P1/P2/P3 + WhatsApp/Email) */}
-                <ClientQuestions
-                  questions={result.questions}
-                  presetId={result.presetId}
-                  onUpdateQuestion={handleUpdateQuestion}
-                  onDeleteQuestion={handleDeleteQuestion}
-                  onAddQuestion={handleAddQuestion}
-                  onSpotlightClauses={handleSpotlightClauses}
-                />
-              </section>
-            </div>
+      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-4 py-6 sm:px-6">
+        {!showWorkspace ? (
+          /* State A: Focused Intake & Calm Loading */
+          <div className="flex flex-1 flex-col justify-center">
+            <InputComposer
+              rawInput={rawInput}
+              onRawInputChange={handleRawInputChange}
+              onSelectSample={handleSelectSample}
+              isAnalyzing={isAnalyzing}
+              onAnalyze={() => runAnalysis()}
+              errorMessage={errorMessage}
+            />
           </div>
         ) : (
-          /* Empty State Guidance before first analysis */
-          !isAnalyzing && (
-            <section className="rounded-xl border border-dashed border-slate-300 bg-white/70 p-6 text-center dark:border-slate-800 dark:bg-slate-900/50">
-              <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-full bg-slate-100 text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                <FileSearch className="h-5 w-5" aria-hidden="true" />
+          /* State B: Focused Split-Screen Workspace */
+          result &&
+          readiness && (
+            <div className="flex flex-1 flex-col gap-5">
+              {/* Inline Error Notice if Re-analyze Failed */}
+              {errorMessage && (
+                <div
+                  role="alert"
+                  className="rounded-xl border border-rose-200/80 bg-rose-50/80 px-4 py-2.5 text-[13px] text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200"
+                >
+                  {errorMessage}
+                </div>
+              )}
+
+              {/* Mobile View Switcher */}
+              <div
+                role="tablist"
+                aria-label="Workspace view"
+                className="grid grid-cols-2 rounded-xl border border-zinc-200/80 bg-white p-1 lg:hidden dark:border-zinc-800 dark:bg-zinc-900"
+              >
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileTab === 'source'}
+                  onClick={() => setMobileTab('source')}
+                  className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
+                    mobileTab === 'source'
+                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                      : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                  }`}
+                >
+                  Client message
+                </button>
+                <button
+                  type="button"
+                  role="tab"
+                  aria-selected={mobileTab === 'review'}
+                  onClick={() => setMobileTab('review')}
+                  className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
+                    mobileTab === 'review'
+                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                      : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                  }`}
+                >
+                  Scope review
+                </button>
               </div>
-              <h3 className="mt-3 text-sm font-bold text-slate-900 dark:text-white">
-                Ready for Evidence-Anchored Scoping
-              </h3>
-              <p className="mx-auto mt-1 max-w-lg text-xs leading-relaxed text-slate-600 dark:text-slate-400">
-                Pick one of the 3 sample briefs above or paste a client message to
-                see the split-screen workspace: verbatim indexed clauses on the
-                left, audited requirements, guardrail gaps, and copy-ready client
-                questions on the right.
-              </p>
-            </section>
+
+              {/* 12-Col Split Desk */}
+              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
+                {/* Left Pane: Natural Client Message + Inline Edit */}
+                <div
+                  className={`lg:col-span-5 ${
+                    mobileTab === 'source' ? 'block' : 'hidden lg:block'
+                  }`}
+                >
+                  <SourcePane
+                    rawInput={result.rawInput}
+                    clauses={result.clauses}
+                    vagueHits={result.vagueHits}
+                    activeClauseIds={activeClauseIds}
+                    activeHighlightTone={activeHighlightTone}
+                    highlightNonce={highlightNonce}
+                    isAnalyzing={isAnalyzing}
+                    onSelectClause={handleSelectSourceClause}
+                    onClearSelection={() => setActiveClauseIds([])}
+                    onReanalyze={(nextText) =>
+                      runAnalysis(nextText, undefined, false)
+                    }
+                  />
+                </div>
+
+                {/* Right Pane: Readiness + 2 Focused Tabs */}
+                <section
+                  aria-label="Scope review workspace"
+                  className={`flex flex-col gap-5 lg:col-span-7 ${
+                    mobileTab === 'review' ? 'block' : 'hidden lg:block'
+                  }`}
+                >
+                  {/* Scope Readiness Header */}
+                  <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 dark:border-zinc-800/80 dark:bg-zinc-900">
+                    <div className="flex flex-wrap items-center justify-between gap-3">
+                      <div className="flex items-center gap-2.5">
+                        <span
+                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${readiness.tone.dot}`}
+                          aria-hidden="true"
+                        />
+                        <h2 className="text-[15px] font-semibold text-zinc-900 dark:text-zinc-100">
+                          {readiness.verdict}
+                        </h2>
+                        <span
+                          className={`font-mono text-sm font-semibold tabular-nums ${readiness.tone.text}`}
+                        >
+                          {result.clarity.score}/100
+                        </span>
+                      </div>
+
+                      {/* Quiet Explanatory Project Type Popover */}
+                      <ProjectTypeMenu
+                        activePresetId={result.presetId}
+                        suggestedPresetId={suggestedPresetId}
+                        isAutoSelected={isAutoSelectedPreset}
+                        disabled={isAnalyzing}
+                        onSelectPreset={(nextPreset) =>
+                          runAnalysis(result.rawInput, nextPreset, true)
+                        }
+                      />
+                    </div>
+
+                    {/* Smooth Live Progress Bar */}
+                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                      <div
+                        className={`h-full rounded-full transition-all duration-500 ease-out ${readiness.tone.bar}`}
+                        style={{
+                          width: `${Math.max(4, Math.min(100, result.clarity.score))}%`,
+                        }}
+                      />
+                    </div>
+
+                    <p className="mt-2.5 text-[13px] text-zinc-500 dark:text-zinc-400">
+                      {readiness.summary}
+                    </p>
+
+                    {/* Subtle Offline Fallback Strip */}
+                    {(result.meta.mode === 'offline_fallback' ||
+                      result.meta.warning) && (
+                      <div
+                        role="status"
+                        className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400"
+                      >
+                        <span>
+                          Quick local check used while AI was busy — everything
+                          stays grounded in the client’s text.
+                        </span>
+                        <button
+                          type="button"
+                          onClick={() =>
+                            runAnalysis(
+                              result.rawInput,
+                              result.presetId,
+                              isManualPreset
+                            )
+                          }
+                          className="inline-flex shrink-0 items-center gap-1 font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-zinc-100"
+                        >
+                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
+                          <span>Retry with AI</span>
+                        </button>
+                      </div>
+                    )}
+                  </div>
+
+                  {/* 2-Tab Underline Navigation */}
+                  <div
+                    role="tablist"
+                    aria-label="Brief sections"
+                    className="flex items-center gap-6 border-b border-zinc-200/80 px-1 dark:border-zinc-800"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'scope'}
+                      onClick={() => setActiveTab('scope')}
+                      className={`relative flex items-center gap-2 pb-3 text-[13px] font-medium transition ${
+                        activeTab === 'scope'
+                          ? 'text-zinc-900 dark:text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      <span>Scope &amp; Risks</span>
+                      {openAttentionCount > 0 && (
+                        <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          {openAttentionCount}
+                        </span>
+                      )}
+                      {activeTab === 'scope' && (
+                        <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
+                      )}
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={activeTab === 'reply'}
+                      onClick={() => setActiveTab('reply')}
+                      className={`relative flex items-center gap-2 pb-3 text-[13px] font-medium transition ${
+                        activeTab === 'reply'
+                          ? 'text-zinc-900 dark:text-zinc-100'
+                          : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                      }`}
+                    >
+                      <span>Client Reply</span>
+                      <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                        {activeClientQuestions.length}
+                      </span>
+                      {activeTab === 'reply' && (
+                        <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
+                      )}
+                    </button>
+                  </div>
+
+                  {/* Active Tab Panel */}
+                  <div className="space-y-4">
+                    {activeTab === 'scope' && (
+                      <>
+                        <HitleTriageBar
+                          pendingItems={pendingTriageItems}
+                          activeClauseIds={activeClauseIds}
+                          onConfirmItem={(reqId) =>
+                            handleTriageDecision(reqId, 'confirmed')
+                          }
+                          onAskClientItem={(reqId) =>
+                            handleTriageDecision(reqId, 'ask_client')
+                          }
+                          onSpotlightClauses={handleSpotlightClauses}
+                        />
+
+                        <BucketSection
+                          requirements={result.requirements}
+                          missingDecisions={result.missingDecisions}
+                          activeClauseIds={activeClauseIds}
+                          undoableReqIds={triageUndoStack.map(
+                            (item) => item.reqId
+                          )}
+                          onUndoTriage={handleUndoTriage}
+                          onSpotlightClauses={handleSpotlightClauses}
+                          onUpdateMissingDecision={handleUpdateMissingDecision}
+                        />
+                      </>
+                    )}
+
+                    {activeTab === 'reply' && (
+                      <ClientQuestions
+                        questions={result.questions}
+                        presetId={result.presetId}
+                        includeSetupContent={includeSetupContent}
+                        includeDesignRefs={includeDesignRefs}
+                        excludedQuestionIds={excludedQuestionIds}
+                        onToggleSetupContent={() =>
+                          setIncludeSetupContent((prev) => !prev)
+                        }
+                        onToggleDesignRefs={() =>
+                          setIncludeDesignRefs((prev) => !prev)
+                        }
+                        onToggleQuestionIncluded={handleToggleQuestionIncluded}
+                        onUpdateQuestion={handleUpdateQuestion}
+                        onDeleteQuestion={handleDeleteQuestion}
+                        onAddQuestion={handleAddQuestion}
+                        onSpotlightClauses={handleSpotlightClauses}
+                      />
+                    )}
+                  </div>
+                </section>
+              </div>
+            </div>
           )
         )}
       </main>
 
-      {/* Stage 6: Three-Layer Verification Trace Modal */}
+      {/* Verification Details Modal (Opened from quiet footer link) */}
       <AuditInspectorModal
         isOpen={isAuditModalOpen}
         result={result}
         onClose={() => setIsAuditModalOpen(false)}
       />
 
-      {/* Subtle Non-Intrusive Footer */}
-      <footer className="mt-auto border-t border-slate-200 bg-white px-4 py-3 text-center text-xs text-slate-500 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-400">
-        Zero server storage (draft auto-saved locally) • BriefReady is a scoping
-        aid, not legal counsel.
+      {/* Zero-Layout-Shift Floating Bottom Toast */}
+      {toast && (
+        <div
+          role="status"
+          className="animate-toast-in fixed bottom-5 left-1/2 z-50 flex items-center gap-3 rounded-full bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-950"
+        >
+          <span>{toast.message}</span>
+          {toast.onUndo && (
+            <button
+              type="button"
+              onClick={toast.onUndo}
+              className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-semibold text-white transition hover:bg-white/25 dark:bg-zinc-900/10 dark:text-zinc-950 dark:hover:bg-zinc-900/20"
+            >
+              <Undo2 className="h-3 w-3" aria-hidden="true" />
+              <span>{toast.undoLabel ?? 'Undo'}</span>
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* Quiet Footer */}
+      <footer className="mt-auto border-t border-zinc-200/70 px-4 py-3.5 text-center text-xs text-zinc-400 dark:border-zinc-900 dark:text-zinc-500">
+        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-x-3 gap-y-1">
+          <span>Saved privately in your browser</span>
+          {result && (
+            <>
+              <span aria-hidden="true">·</span>
+              <button
+                type="button"
+                onClick={() => setIsAuditModalOpen(true)}
+                className="font-medium text-zinc-500 underline-offset-4 transition hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-200"
+              >
+                How was this analyzed?
+              </button>
+            </>
+          )}
+          <span aria-hidden="true">·</span>
+          <span>Scoping aid, not legal counsel</span>
+        </div>
       </footer>
     </div>
   );

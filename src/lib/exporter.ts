@@ -1,31 +1,26 @@
 import { getPresetById } from '@/lib/presets';
+import { partitionConfirmedRequirements } from '@/lib/scopeSignals';
 import type {
   BriefAnalysisResult,
   ClientQuestion,
+  ExtractedRequirement,
   PresetId,
   QuestionPriority,
 } from '@/lib/types';
 
-const PRIORITY_META: Record<
-  QuestionPriority,
-  { title: string; short: string; emoji: string }
-> = {
-  P1: {
-    title: 'P1 — Blockers (Scope, Functionality & Timeline)',
-    short: 'P1 Blockers',
-    emoji: '🔴',
-  },
-  P2: {
-    title: 'P2 — Important (Content, Ownership & Handover)',
-    short: 'P2 Important',
-    emoji: '🟡',
-  },
-  P3: {
-    title: 'P3 — Design & Polish (References & Preferences)',
-    short: 'P3 Polish',
-    emoji: '🔵',
-  },
+const BRIEF_QUESTION_HEADINGS: Record<QuestionPriority, string> = {
+  P1: 'Must confirm before quoting',
+  P2: 'Setup & Content',
+  P3: 'Design References',
 };
+
+const CLIENT_OUTREACH_HEADINGS: Record<QuestionPriority, string> = {
+  P1: 'Before we quote:',
+  P2: 'Setup & Content:',
+  P3: 'Design References:',
+};
+
+const PRIORITY_SEQUENCE: readonly QuestionPriority[] = ['P1', 'P2', 'P3'];
 
 function formatClauseRefs(clauseIds: number[]): string {
   if (!clauseIds || clauseIds.length === 0) return '';
@@ -41,11 +36,131 @@ function groupQuestionsByPriority(questions: ClientQuestion[]) {
 }
 
 /**
- * Generates a clean, evidence-anchored Markdown project brief.
+ * Deterministically strips internal developer/audit tags ([C#], P1/P2/P3
+ * priority labels, "Missing: ..." prefixes, and raw snake_case pillar slugs)
+ * from client-facing outreach messages without altering question meaning.
+ */
+export function sanitizeClientQuestionText(rawText: string): string {
+  let text = rawText.trim();
+  if (!text) return '';
+
+  // 1. Strip parenthesized/bracketed clause citations like (Source: [C3]), ([C1], [C2]), [C3]
+  text = text.replace(
+    /\(\s*(?:(?:source|ref|clause)\s*:\s*)?\[C\d+(?:\s*,\s*C?\d+)*\](?:\s*,\s*\[C\d+\])*\s*\)/gi,
+    ' '
+  );
+  text = text.replace(/\[C\d+(?:\s*,\s*C?\d+)*\]/gi, ' ');
+
+  // 2. Strip parenthesized or bracketed "Missing: ..." audit references
+  text = text.replace(/\(\s*Missing\s*:[^)]*\)/gi, ' ');
+  text = text.replace(/\[\s*Missing\s*:[^\]]*\]/gi, ' ');
+
+  // 3. Strip leading, trailing, or slug-based "Missing: ..." tags
+  text = text.replace(/^Missing\s*:\s*[^—–:|.;?\n-]{1,80}\s*[—–:|-]\s*/i, '');
+  text = text.replace(
+    /(?:\s*[—–|,-]\s*|([.?!])\s+)Missing\s*:\s*[^?!\n]{1,80}$/i,
+    '$1'
+  );
+  text = text.replace(
+    /\bMissing\s*:\s*[a-z][a-z0-9]*(?:_[a-z0-9]+)+\b/gi,
+    ' '
+  );
+  text = text.replace(/\bMissing\s*:\s*/g, ' ');
+
+  // 4. Strip internal priority labels (P1 Blocker, P2 Important, P3, [P1], (P2), etc.)
+  text = text.replace(
+    /[\[(]\s*P[123](?:\s*[—–:-]?\s*(?:Blockers?|Important|Polish|Critical|Priority))?\s*[\])]/gi,
+    ' '
+  );
+  text = text.replace(
+    /\bP[123]\s*(?:[—–:-]\s*)?(?:Blockers?|Important|Polish|Critical|Priority)\b\s*[:—–-]?/gi,
+    ' '
+  );
+  text = text.replace(/\bP[123]\b\s*[:—–-]?/g, ' ');
+
+  // 5. Strip parenthesized, bracketed, leading, or trailing raw snake_case pillar slugs
+  text = text.replace(
+    /[\[(]\s*(?:pillar\s*:\s*)?[a-z][a-z0-9]*(?:_[a-z0-9]+)+\s*[\])]/gi,
+    ' '
+  );
+  text = text.replace(
+    /(?:^|\s*[—–|]\s*)[a-z][a-z0-9]*(?:_[a-z0-9]+)+\s*[:—–-]\s*/g,
+    ' '
+  );
+  text = text.replace(
+    /(?:\s*[—–|-]\s*|([.?!])\s+)[a-z][a-z0-9]*(?:_[a-z0-9]+)+\s*$/g,
+    '$1'
+  );
+
+  // 6. Convert any remaining standalone inline snake_case slug into plain words
+  // while leaving URL paths and email addresses intact
+  text = text.replace(
+    /(^|[\s"'(\[])([a-z][a-z0-9]*(?:_[a-z0-9]+)+)(?=[\s"'.,;:!?)\]]|$)/g,
+    (_match, prefix: string, slug: string) =>
+      `${prefix}${slug.replace(/_/g, ' ')}`
+  );
+
+  // 7. Clean up empty wrappers, orphaned separators, and extra whitespace
+  text = text.replace(/\(\s*[,;:\-—–]*\s*\)/g, ' ');
+  text = text.replace(/\[\s*[,;:\-—–]*\s*\]/g, ' ');
+  text = text.replace(/\s{2,}/g, ' ').trim();
+  text = text.replace(/^[\s,;—–:-]+/, '').trim();
+  text = text.replace(/\s+([?,.;:!])/g, '$1');
+  text = text.replace(/\s*[—–:-]+$/, '').trim();
+
+  if (text.length > 0) {
+    text = text.charAt(0).toUpperCase() + text.slice(1);
+  }
+
+  return text;
+}
+
+/**
+ * Formats confirmed scope items (and explicit out-of-scope boundaries if present)
+ * into a clean, proposal-ready list for one-click copying.
+ */
+export function formatConfirmedScopeAsList(
+  requirements: ExtractedRequirement[]
+): string {
+  const confirmedAll = requirements.filter((r) => r.status === 'Confirmed');
+  const { included, exclusions } = partitionConfirmedRequirements(confirmedAll);
+
+  if (included.length === 0 && exclusions.length === 0) {
+    return 'No confirmed scope items yet.';
+  }
+
+  const lines: string[] = [];
+
+  if (included.length > 0) {
+    lines.push('Confirmed Scope:');
+    included.forEach((req) => {
+      lines.push(`- ${req.statement}`);
+    });
+  }
+
+  if (exclusions.length > 0) {
+    if (lines.length > 0) lines.push('');
+    lines.push('Out of Scope:');
+    exclusions.forEach((req) => {
+      lines.push(`- ${req.statement}`);
+    });
+  }
+
+  return lines.join('\n');
+}
+
+/**
+ * Generates a clean, evidence-anchored Markdown project brief with
+ * continuous global question numbering.
  */
 export function formatBriefAsMarkdown(result: BriefAnalysisResult): string {
   const preset = getPresetById(result.presetId);
-  const confirmed = result.requirements.filter((r) => r.status === 'Confirmed');
+  const titleSuffix = result.presetId !== 'general' ? ` — ${preset.name}` : '';
+  const confirmedAll = result.requirements.filter(
+    (r) => r.status === 'Confirmed'
+  );
+  const { included: confirmed, exclusions } =
+    partitionConfirmedRequirements(confirmedAll);
   const unclear = result.requirements.filter((r) => r.status === 'Unclear');
   const pendingTriage = result.requirements.filter(
     (r) => r.status === 'Needs_User_Call'
@@ -54,44 +169,48 @@ export function formatBriefAsMarkdown(result: BriefAnalysisResult): string {
 
   const lines: string[] = [];
 
-  lines.push(`# Project Brief Review — ${preset.name}`);
+  lines.push(`# Project Scope Brief${titleSuffix}`);
   lines.push('');
   lines.push(
     `- **Clarity Score:** ${result.clarity.score}/100 (${result.clarity.riskLevel})`
   );
   lines.push(
-    `- **Guardrail Pillars Confirmed:** ${result.clarity.confirmedPillars}/${result.clarity.totalPillars}`
+    `- **Core Details Covered:** ${result.clarity.confirmedPillars}/${result.clarity.totalPillars}`
   );
   lines.push(
-    `- **Verification Mode:** ${result.meta.mode} (${result.meta.modelUsed})`
-  );
-  lines.push(
-    `- **Reviewed At:** ${new Date(result.meta.analyzedAt).toLocaleString()}`
+    `- **Reviewed:** ${new Date(result.meta.analyzedAt).toLocaleString()}`
   );
   lines.push('');
 
-  lines.push('## 1. Confirmed Requirements');
+  lines.push('## Confirmed Scope');
   if (confirmed.length === 0) {
     lines.push('_None explicitly confirmed yet._');
   } else {
     for (const req of confirmed) {
       const refs = formatClauseRefs(req.clause_ids);
       lines.push(
-        `- **[${req.category}]** ${req.statement}${refs ? ` _(Source: ${refs})_` : ''}`
+        `- **${req.category}:** ${req.statement}${refs ? ` _(${refs})_` : ''}`
       );
     }
   }
   lines.push('');
 
-  lines.push('## 2. Unclear Terms & Scope Risks');
+  if (exclusions.length > 0) {
+    lines.push('## Out of Scope / Exclusions');
+    for (const req of exclusions) {
+      const refs = formatClauseRefs(req.clause_ids);
+      lines.push(`- ${req.statement}${refs ? ` _(${refs})_` : ''}`);
+    }
+    lines.push('');
+  }
+
+  lines.push('## Unclear Requests & Scope Risks');
   if (unclear.length === 0) {
     lines.push('_No unclear or subjective terms flagged._');
   } else {
     for (const req of unclear) {
       const refs = formatClauseRefs(req.clause_ids);
-      lines.push(
-        `- **[${req.category}]** ${req.statement}${refs ? ` _(Source: ${refs})_` : ''}`
-      );
+      lines.push(`- ${req.statement}${refs ? ` _(${refs})_` : ''}`);
       if (req.risk_note) {
         lines.push(`  - _Risk:_ ${req.risk_note}`);
       }
@@ -100,12 +219,10 @@ export function formatBriefAsMarkdown(result: BriefAnalysisResult): string {
   lines.push('');
 
   if (pendingTriage.length > 0) {
-    lines.push('## 3. Pending Scoping Decisions (Needs Your Call)');
+    lines.push('## Needs Your Call');
     for (const req of pendingTriage) {
       const refs = formatClauseRefs(req.clause_ids);
-      lines.push(
-        `- **[${req.category}]** ${req.statement}${refs ? ` _(Source: ${refs})_` : ''}`
-      );
+      lines.push(`- ${req.statement}${refs ? ` _(${refs})_` : ''}`);
       if (req.risk_note) {
         lines.push(`  - _Note:_ ${req.risk_note}`);
       }
@@ -113,32 +230,13 @@ export function formatBriefAsMarkdown(result: BriefAnalysisResult): string {
     lines.push('');
   }
 
-  lines.push('## Missing Decisions & Project Pillars');
+  lines.push('## Missing Details');
   if (result.missingDecisions.length === 0) {
-    lines.push('_All required project pillars are resolved._');
+    lines.push('_All core project details are covered._');
   } else {
     for (const item of result.missingDecisions) {
       const statusLabel = item.isResolved ? 'Resolved' : 'To be confirmed';
-      lines.push(
-        `- **[${item.priority}] ${item.label}:** ${item.value} _(${statusLabel})_`
-      );
-    }
-  }
-  lines.push('');
-
-  lines.push('## Deliverables Checklist');
-  if (result.deliverables.length === 0) {
-    lines.push('_No deliverables listed._');
-  } else {
-    for (const deliv of result.deliverables) {
-      const box = deliv.completed ? '[x]' : '[ ]';
-      const refs = formatClauseRefs(deliv.clause_ids);
-      lines.push(
-        `- ${box} **${deliv.title}** — _${deliv.status}_${refs ? ` (${refs})` : ''}`
-      );
-      if (deliv.note) {
-        lines.push(`  - ${deliv.note}`);
-      }
+      lines.push(`- **${item.label}:** ${item.value} _(${statusLabel})_`);
     }
   }
   lines.push('');
@@ -146,38 +244,44 @@ export function formatBriefAsMarkdown(result: BriefAnalysisResult): string {
   lines.push('## Open Client Questions');
   if (result.questions.length === 0) {
     lines.push('_No open client questions._');
+    lines.push('');
   } else {
-    (['P1', 'P2', 'P3'] as QuestionPriority[]).forEach((priority) => {
+    let questionNumber = 1;
+    PRIORITY_SEQUENCE.forEach((priority) => {
       const bucket = groupedQuestions[priority];
       if (bucket.length === 0) return;
-      lines.push(`### ${PRIORITY_META[priority].title}`);
-      bucket.forEach((q, idx) => {
-        const ref = q.sourceRef ? ` _(${q.sourceRef})_` : '';
-        lines.push(`${idx + 1}. ${q.question}${ref}`);
+      lines.push(`### ${BRIEF_QUESTION_HEADINGS[priority]}`);
+      bucket.forEach((q) => {
+        lines.push(
+          `${questionNumber++}. ${sanitizeClientQuestionText(q.question)}`
+        );
       });
       lines.push('');
     });
   }
 
   lines.push('---');
-  lines.push('### Indexed Original Request');
-  for (const clause of result.clauses) {
-    lines.push(`- **[C${clause.id}]** ${clause.text}`);
-  }
+  lines.push('### Original Client Message');
+  lines.push(result.rawInput.trim());
   lines.push('');
-  lines.push(
-    '_Generated with BriefReady (Zero-Assumption Scoping Aid — not legal counsel)._'
-  );
+  lines.push('_Prepared with BriefReady._');
 
   return lines.join('\n');
 }
 
 /**
- * Generates a clean plain-text project brief suitable for email, Notion, or Docs.
+ * Generates a clean plain-text project brief suitable for email, Notion, or Docs,
+ * with continuous global question numbering.
  */
 export function formatBriefAsPlainText(result: BriefAnalysisResult): string {
   const preset = getPresetById(result.presetId);
-  const confirmed = result.requirements.filter((r) => r.status === 'Confirmed');
+  const titleSuffix =
+    result.presetId !== 'general' ? ` — ${preset.name.toUpperCase()}` : '';
+  const confirmedAll = result.requirements.filter(
+    (r) => r.status === 'Confirmed'
+  );
+  const { included: confirmed, exclusions } =
+    partitionConfirmedRequirements(confirmedAll);
   const unclear = result.requirements.filter((r) => r.status === 'Unclear');
   const pendingTriage = result.requirements.filter(
     (r) => r.status === 'Needs_User_Call'
@@ -186,41 +290,43 @@ export function formatBriefAsPlainText(result: BriefAnalysisResult): string {
 
   const lines: string[] = [];
 
-  lines.push(`PROJECT BRIEF REVIEW — ${preset.name.toUpperCase()}`);
-  lines.push('='.repeat(54));
+  lines.push(`PROJECT SCOPE BRIEF${titleSuffix}`);
+  lines.push('='.repeat(48));
   lines.push(
     `Clarity Score: ${result.clarity.score}/100 (${result.clarity.riskLevel})`
   );
   lines.push(
-    `Guardrail Pillars Confirmed: ${result.clarity.confirmedPillars}/${result.clarity.totalPillars}`
+    `Core Details Covered: ${result.clarity.confirmedPillars}/${result.clarity.totalPillars}`
   );
-  lines.push(`Mode: ${result.meta.mode} (${result.meta.modelUsed})`);
   lines.push('');
 
-  lines.push('CONFIRMED REQUIREMENTS');
-  lines.push('-'.repeat(24));
+  lines.push('CONFIRMED SCOPE');
+  lines.push('-'.repeat(20));
   if (confirmed.length === 0) {
     lines.push('None explicitly confirmed yet.');
   } else {
     confirmed.forEach((req, idx) => {
-      const refs = formatClauseRefs(req.clause_ids);
-      lines.push(
-        `${idx + 1}. [${req.category}] ${req.statement}${refs ? ` (Source: ${refs})` : ''}`
-      );
+      lines.push(`${idx + 1}. [${req.category}] ${req.statement}`);
     });
   }
   lines.push('');
 
-  lines.push('UNCLEAR TERMS & SCOPE RISKS');
-  lines.push('-'.repeat(27));
+  if (exclusions.length > 0) {
+    lines.push('OUT OF SCOPE / EXCLUSIONS');
+    lines.push('-'.repeat(25));
+    exclusions.forEach((req, idx) => {
+      lines.push(`${idx + 1}. ${req.statement}`);
+    });
+    lines.push('');
+  }
+
+  lines.push('UNCLEAR REQUESTS & RISKS');
+  lines.push('-'.repeat(24));
   if (unclear.length === 0) {
     lines.push('No unclear terms flagged.');
   } else {
     unclear.forEach((req, idx) => {
-      const refs = formatClauseRefs(req.clause_ids);
-      lines.push(
-        `${idx + 1}. [${req.category}] ${req.statement}${refs ? ` (Source: ${refs})` : ''}`
-      );
+      lines.push(`${idx + 1}. ${req.statement}`);
       if (req.risk_note) {
         lines.push(`   Risk: ${req.risk_note}`);
       }
@@ -229,95 +335,96 @@ export function formatBriefAsPlainText(result: BriefAnalysisResult): string {
   lines.push('');
 
   if (pendingTriage.length > 0) {
-    lines.push('NEEDS YOUR CALL (PENDING TRIAGE)');
-    lines.push('-'.repeat(32));
+    lines.push('NEEDS YOUR CALL');
+    lines.push('-'.repeat(16));
     pendingTriage.forEach((req, idx) => {
-      const refs = formatClauseRefs(req.clause_ids);
-      lines.push(
-        `${idx + 1}. [${req.category}] ${req.statement}${refs ? ` (Source: ${refs})` : ''}`
-      );
+      lines.push(`${idx + 1}. ${req.statement}`);
     });
     lines.push('');
   }
 
-  lines.push('MISSING DECISIONS');
-  lines.push('-'.repeat(18));
+  lines.push('MISSING DETAILS');
+  lines.push('-'.repeat(16));
   if (result.missingDecisions.length === 0) {
-    lines.push('All required pillars covered.');
+    lines.push('All core project details covered.');
   } else {
     result.missingDecisions.forEach((item) => {
       const badge = item.isResolved ? 'Resolved' : 'To be confirmed';
-      lines.push(`- [${item.priority}] ${item.label}: ${item.value} (${badge})`);
+      lines.push(`- ${item.label}: ${item.value} (${badge})`);
     });
   }
   lines.push('');
 
-  lines.push('DELIVERABLES CHECKLIST');
-  lines.push('-'.repeat(22));
-  if (result.deliverables.length === 0) {
-    lines.push('No deliverables listed.');
-  } else {
-    result.deliverables.forEach((deliv) => {
-      const mark = deliv.completed ? '[DONE]' : '[OPEN]';
-      lines.push(`- ${mark} ${deliv.title} — ${deliv.status}`);
-      if (deliv.note) {
-        lines.push(`  Note: ${deliv.note}`);
-      }
-    });
-  }
-  lines.push('');
-
-  lines.push('CLIENT CLARIFICATION QUESTIONS');
-  lines.push('-'.repeat(30));
+  lines.push('CLIENT QUESTIONS');
+  lines.push('-'.repeat(18));
   if (result.questions.length === 0) {
     lines.push('No open questions.');
+    lines.push('');
   } else {
-    (['P1', 'P2', 'P3'] as QuestionPriority[]).forEach((priority) => {
+    let questionNumber = 1;
+    PRIORITY_SEQUENCE.forEach((priority) => {
       const bucket = groupedQuestions[priority];
       if (bucket.length === 0) return;
-      lines.push(`${PRIORITY_META[priority].title}:`);
-      bucket.forEach((q, idx) => {
-        lines.push(`  ${idx + 1}. ${q.question}`);
+      lines.push(`${BRIEF_QUESTION_HEADINGS[priority]}:`);
+      bucket.forEach((q) => {
+        lines.push(
+          `  ${questionNumber++}. ${sanitizeClientQuestionText(q.question)}`
+        );
       });
       lines.push('');
     });
   }
 
-  lines.push('INDEXED SOURCE CLAUSES');
-  lines.push('-'.repeat(22));
-  result.clauses.forEach((clause) => {
-    lines.push(`[C${clause.id}] ${clause.text}`);
-  });
+  lines.push('ORIGINAL CLIENT MESSAGE');
+  lines.push('-'.repeat(23));
+  lines.push(result.rawInput.trim());
 
   return lines.join('\n');
 }
 
 /**
- * Generates a WhatsApp-friendly reply message with bold priority headers.
+ * Generates a casual, jargon-free WhatsApp reply message.
+ * Uses continuous global numbering and omits section headers when only one priority group is active.
  */
 export function formatQuestionsForWhatsApp(
   questions: ClientQuestion[],
-  presetId: PresetId
+  presetId: PresetId = 'general'
 ): string {
   const preset = getPresetById(presetId);
-  if (questions.length === 0) {
-    return `Hi! Everything in your ${preset.shortLabel.toLowerCase()} brief looks clear so far — ready to proceed once you give the final go-ahead.`;
+  const projectLabel =
+    presetId !== 'general' ? ` for the ${preset.shortLabel.toLowerCase()}` : '';
+  const sanitizedQuestions = questions
+    .map((q) => ({
+      ...q,
+      question: sanitizeClientQuestionText(q.question),
+    }))
+    .filter((q) => q.question.length > 0);
+
+  if (sanitizedQuestions.length === 0) {
+    return `Thanks for sharing the details${projectLabel}! Everything looks clear so far — ready to proceed once you give the final go-ahead.`;
   }
 
-  const grouped = groupQuestionsByPriority(questions);
+  const grouped = groupQuestionsByPriority(sanitizedQuestions);
+  const activePriorities = PRIORITY_SEQUENCE.filter(
+    (priority) => grouped[priority].length > 0
+  );
+  const showSectionHeaders = activePriorities.length >= 2;
+
   const lines: string[] = [];
 
   lines.push(
-    `Hi! Thanks for sharing the details for the ${preset.shortLabel.toLowerCase()}. Before I finalize the timeline and quote, could you quickly confirm these points so we don't assume anything?`
+    'Thanks for sharing the details! Before I lock in an accurate quote and timeline, could you quickly confirm a few points?'
   );
   lines.push('');
 
-  (['P1', 'P2', 'P3'] as QuestionPriority[]).forEach((priority) => {
+  let questionNumber = 1;
+  activePriorities.forEach((priority) => {
     const bucket = grouped[priority];
-    if (bucket.length === 0) return;
-    lines.push(`*${PRIORITY_META[priority].short}:*`);
-    bucket.forEach((q, idx) => {
-      lines.push(`${idx + 1}. ${q.question}`);
+    if (showSectionHeaders) {
+      lines.push(`*${CLIENT_OUTREACH_HEADINGS[priority]}*`);
+    }
+    bucket.forEach((q) => {
+      lines.push(`${questionNumber++}. ${q.question}`);
     });
     lines.push('');
   });
@@ -330,23 +437,36 @@ export function formatQuestionsForWhatsApp(
 }
 
 /**
- * Generates a polished, ready-to-send client email with Subject line.
+ * Generates a polished, jargon-free formal client email with Subject line.
+ * Uses continuous global numbering and omits section headers when only one priority group is active.
  */
 export function formatQuestionsForEmail(
   questions: ClientQuestion[],
-  presetId: PresetId
+  presetId: PresetId = 'general'
 ): string {
   const preset = getPresetById(presetId);
+  const subjectSuffix = presetId !== 'general' ? ` — ${preset.name}` : '';
+  const projectPhrase =
+    presetId !== 'general' ? ` for the ${preset.name.toLowerCase()}` : '';
+  const sanitizedQuestions = questions
+    .map((q) => ({
+      ...q,
+      question: sanitizeClientQuestionText(q.question),
+    }))
+    .filter((q) => q.question.length > 0);
+
   const lines: string[] = [];
 
-  lines.push(`Subject: Quick clarifications before finalizing scope — ${preset.name}`);
+  lines.push(
+    `Subject: Quick clarifications before finalizing scope${subjectSuffix}`
+  );
   lines.push('');
   lines.push('Hi,');
   lines.push('');
 
-  if (questions.length === 0) {
+  if (sanitizedQuestions.length === 0) {
     lines.push(
-      `Thank you for sharing the details for the ${preset.name.toLowerCase()}. Everything looks clear on my end, and I am ready to confirm the final deliverables and schedule.`
+      `Thank you for sharing the details${projectPhrase}. Everything looks clear on my end, and I am ready to confirm the final scope and schedule.`
     );
     lines.push('');
     lines.push('Best regards,');
@@ -354,24 +474,31 @@ export function formatQuestionsForEmail(
   }
 
   lines.push(
-    `Thank you for sharing your requirements for the ${preset.name.toLowerCase()}. To make sure the scope, deliverables, and timeline match your expectations with zero surprises, could you please clarify the following items?`
+    `Thank you for sharing your requirements${projectPhrase}. Before I lock in an accurate quote, scope, and timeline, could you please clarify the following points?`
   );
   lines.push('');
 
-  const grouped = groupQuestionsByPriority(questions);
+  const grouped = groupQuestionsByPriority(sanitizedQuestions);
+  const activePriorities = PRIORITY_SEQUENCE.filter(
+    (priority) => grouped[priority].length > 0
+  );
+  const showSectionHeaders = activePriorities.length >= 2;
 
-  (['P1', 'P2', 'P3'] as QuestionPriority[]).forEach((priority) => {
+  let questionNumber = 1;
+  activePriorities.forEach((priority) => {
     const bucket = grouped[priority];
-    if (bucket.length === 0) return;
-    lines.push(PRIORITY_META[priority].title);
-    bucket.forEach((q, idx) => {
-      lines.push(`  ${idx + 1}. ${q.question}`);
+    if (showSectionHeaders) {
+      lines.push(CLIENT_OUTREACH_HEADINGS[priority]);
+    }
+    bucket.forEach((q) => {
+      const indent = showSectionHeaders ? '  ' : '';
+      lines.push(`${indent}${questionNumber++}. ${q.question}`);
     });
     lines.push('');
   });
 
   lines.push(
-    'Once you confirm these details, I will lock in the finalized brief, deliverables checklist, and launch milestones.'
+    'Once you confirm these details, I will share the finalized scope and timeline.'
   );
   lines.push('');
   lines.push('Best regards,');

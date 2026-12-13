@@ -1,19 +1,14 @@
 'use client';
 
-import { useMemo, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  AlertCircle,
-  AlertTriangle,
   Check,
   Copy,
-  Eye,
-  EyeOff,
-  Info,
   Mail,
   MessageCircle,
-  MessageSquareText,
   Pencil,
   Plus,
+  Quote,
   Trash2,
   X,
 } from 'lucide-react';
@@ -21,13 +16,22 @@ import {
   copyToClipboard,
   formatQuestionsForEmail,
   formatQuestionsForWhatsApp,
+  sanitizeClientQuestionText,
 } from '@/lib/exporter';
 import type { ClientQuestion, PresetId, QuestionPriority } from '@/lib/types';
 import type { HighlightTone } from '@/components/SourcePane';
 
+type MessageTone = 'whatsapp' | 'email';
+
 interface ClientQuestionsProps {
   questions: ClientQuestion[];
   presetId: PresetId;
+  includeSetupContent: boolean;
+  includeDesignRefs: boolean;
+  excludedQuestionIds: string[];
+  onToggleSetupContent: () => void;
+  onToggleDesignRefs: () => void;
+  onToggleQuestionIncluded: (question: ClientQuestion) => void;
   onUpdateQuestion: (
     id: string,
     updates: { question: string; priority: QuestionPriority }
@@ -37,34 +41,20 @@ interface ClientQuestionsProps {
   onSpotlightClauses: (clauseIds: number[], tone: HighlightTone) => void;
 }
 
-const PRIORITY_GROUPS: Array<{
-  priority: QuestionPriority;
-  label: string;
-  subtitle: string;
-  badgeClasses: string;
-}> = [
-  {
-    priority: 'P1',
-    label: 'P1 Blockers',
-    subtitle: 'Must confirm before quoting or starting work',
-    badgeClasses:
-      'border-rose-200 bg-rose-50 text-rose-800 dark:border-rose-800/70 dark:bg-rose-950/60 dark:text-rose-300',
-  },
-  {
-    priority: 'P2',
-    label: 'P2 Important',
-    subtitle: 'Ownership, content supply, and handover details',
-    badgeClasses:
-      'border-amber-200 bg-amber-50 text-amber-900 dark:border-amber-800/70 dark:bg-amber-950/60 dark:text-amber-300',
-  },
-  {
-    priority: 'P3',
-    label: 'P3 Design & Polish',
-    subtitle: 'Visual references and nice-to-have preferences',
-    badgeClasses:
-      'border-blue-200 bg-blue-50 text-blue-800 dark:border-blue-800/70 dark:bg-blue-950/60 dark:text-blue-300',
-  },
-];
+const PRIORITY_ORDER: Record<QuestionPriority, number> = {
+  P1: 0,
+  P2: 1,
+  P3: 2,
+};
+
+const PRIORITY_META: Record<
+  QuestionPriority,
+  { label: string; dot: string; next: QuestionPriority }
+> = {
+  P1: { label: 'Must ask', dot: 'bg-rose-500', next: 'P2' },
+  P2: { label: 'Important', dot: 'bg-amber-500', next: 'P3' },
+  P3: { label: 'Nice to know', dot: 'bg-zinc-400', next: 'P1' },
+};
 
 function extractClauseIds(sourceRef?: string): number[] {
   if (!sourceRef) return [];
@@ -79,40 +69,109 @@ function extractClauseIds(sourceRef?: string): number[] {
 export default function ClientQuestions({
   questions,
   presetId,
+  includeSetupContent,
+  includeDesignRefs,
+  excludedQuestionIds,
+  onToggleSetupContent,
+  onToggleDesignRefs,
+  onToggleQuestionIncluded,
   onUpdateQuestion,
   onDeleteQuestion,
   onAddQuestion,
   onSpotlightClauses,
 }: ClientQuestionsProps) {
-  const [format, setFormat] = useState<'whatsapp' | 'email'>('whatsapp');
-  const [showPreview, setShowPreview] = useState(false);
+  const [tone, setTone] = useState<MessageTone>('whatsapp');
   const [copied, setCopied] = useState(false);
+  const copyTimerRef = useRef<number | null>(null);
 
   const [editingId, setEditingId] = useState<string | null>(null);
   const [editQuestionText, setEditQuestionText] = useState('');
   const [editPriority, setEditPriority] = useState<QuestionPriority>('P1');
 
-  const [isAdding, setIsAdding] = useState(false);
   const [newQuestionText, setNewQuestionText] = useState('');
   const [newPriority, setNewPriority] = useState<QuestionPriority>('P1');
 
+  useEffect(() => {
+    return () => {
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+    };
+  }, []);
+
+  const excludedSet = useMemo(
+    () => new Set(excludedQuestionIds),
+    [excludedQuestionIds]
+  );
+
+  const sortedQuestions = useMemo(
+    () =>
+      [...questions].sort(
+        (a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]
+      ),
+    [questions]
+  );
+
+  const p2Count = useMemo(
+    () => questions.filter((q) => q.priority === 'P2').length,
+    [questions]
+  );
+
+  const p3Count = useMemo(
+    () => questions.filter((q) => q.priority === 'P3').length,
+    [questions]
+  );
+
+  const isPriorityGroupActive = (priority: QuestionPriority) => {
+    if (priority === 'P1') return true;
+    if (priority === 'P2') return includeSetupContent;
+    return includeDesignRefs;
+  };
+
+  const includedQuestions = useMemo(
+    () =>
+      sortedQuestions.filter(
+        (q) =>
+          (q.priority === 'P1' ||
+            (q.priority === 'P2' && includeSetupContent) ||
+            (q.priority === 'P3' && includeDesignRefs)) &&
+          !excludedSet.has(q.id)
+      ),
+    [sortedQuestions, includeSetupContent, includeDesignRefs, excludedSet]
+  );
+
   const formattedMessage = useMemo(() => {
-    return format === 'whatsapp'
-      ? formatQuestionsForWhatsApp(questions, presetId)
-      : formatQuestionsForEmail(questions, presetId);
-  }, [format, questions, presetId]);
+    return tone === 'whatsapp'
+      ? formatQuestionsForWhatsApp(includedQuestions, presetId)
+      : formatQuestionsForEmail(includedQuestions, presetId);
+  }, [tone, includedQuestions, presetId]);
+
+  const handleSelectTone = (nextTone: MessageTone) => {
+    setTone(nextTone);
+    setCopied(false);
+    if (copyTimerRef.current !== null) {
+      window.clearTimeout(copyTimerRef.current);
+      copyTimerRef.current = null;
+    }
+  };
 
   const handleCopyMessage = async () => {
     const ok = await copyToClipboard(formattedMessage);
     if (ok) {
       setCopied(true);
-      window.setTimeout(() => setCopied(false), 2000);
+      if (copyTimerRef.current !== null) {
+        window.clearTimeout(copyTimerRef.current);
+      }
+      copyTimerRef.current = window.setTimeout(() => {
+        setCopied(false);
+        copyTimerRef.current = null;
+      }, 2000);
     }
   };
 
   const handleStartEdit = (q: ClientQuestion) => {
     setEditingId(q.id);
-    setEditQuestionText(q.question);
+    setEditQuestionText(sanitizeClientQuestionText(q.question) || q.question);
     setEditPriority(q.priority);
   };
 
@@ -123,75 +182,53 @@ export default function ClientQuestions({
     setEditingId(null);
   };
 
-  const handleCreateCustom = (e: React.FormEvent) => {
+  const handleQuickAdd = (e: React.FormEvent) => {
     e.preventDefault();
     const trimmed = newQuestionText.trim();
     if (!trimmed) return;
     onAddQuestion({ question: trimmed, priority: newPriority });
     setNewQuestionText('');
     setNewPriority('P1');
-    setIsAdding(false);
-  };
-
-  const renderPriorityIcon = (priority: QuestionPriority) => {
-    if (priority === 'P1') {
-      return <AlertCircle className="h-3.5 w-3.5" aria-hidden="true" />;
-    }
-    if (priority === 'P2') {
-      return <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />;
-    }
-    return <Info className="h-3.5 w-3.5" aria-hidden="true" />;
   };
 
   return (
-    <section
-      aria-label="Copy-ready client clarification questions"
-      className="rounded-xl border border-slate-200 bg-white p-4 shadow-xs dark:border-slate-800 dark:bg-slate-900"
-    >
-      {/* Top Bar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-100 pb-3 dark:border-slate-800">
-        <div className="flex items-center gap-2">
-          <MessageSquareText
-            className="h-4 w-4 text-blue-600 dark:text-blue-400"
-            aria-hidden="true"
-          />
-          <h3 className="text-sm font-bold text-slate-900 dark:text-white">
-            Copy-Ready Client Questions
-          </h3>
-          <span className="rounded-full bg-slate-100 px-2 py-0.5 font-mono text-[11px] font-semibold text-slate-700 dark:bg-slate-800 dark:text-slate-300">
-            {questions.length}
-          </span>
-        </div>
-
-        {/* Format Toggle + Actions */}
-        <div className="flex flex-wrap items-center gap-2">
-          {/* WhatsApp / Email Segmented Toggle */}
+    <div className="space-y-4">
+      {/* 1. Always-Visible Live Message Composer */}
+      <section
+        aria-label="Ready-to-send client reply"
+        className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white dark:border-zinc-800/80 dark:bg-zinc-900"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
+          {/* Segmented Tone Switcher */}
           <div
             role="group"
-            aria-label="Message format"
-            className="inline-flex rounded-lg border border-slate-200 bg-slate-100 p-0.5 dark:border-slate-700 dark:bg-slate-800"
+            aria-label="Reply channel"
+            className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-800"
           >
             <button
               type="button"
-              onClick={() => setFormat('whatsapp')}
-              aria-pressed={format === 'whatsapp'}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-blue-600/30 ${
-                format === 'whatsapp'
-                  ? 'bg-white text-emerald-700 shadow-xs dark:bg-slate-900 dark:text-emerald-400'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+              onClick={() => handleSelectTone('whatsapp')}
+              aria-pressed={tone === 'whatsapp'}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                tone === 'whatsapp'
+                  ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
               }`}
             >
-              <MessageCircle className="h-3.5 w-3.5" aria-hidden="true" />
+              <MessageCircle
+                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+                aria-hidden="true"
+              />
               <span>WhatsApp</span>
             </button>
             <button
               type="button"
-              onClick={() => setFormat('email')}
-              aria-pressed={format === 'email'}
-              className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 text-xs font-semibold transition focus:outline-none focus:ring-2 focus:ring-blue-600/30 ${
-                format === 'email'
-                  ? 'bg-white text-blue-700 shadow-xs dark:bg-slate-900 dark:text-blue-400'
-                  : 'text-slate-600 hover:text-slate-900 dark:text-slate-300'
+              onClick={() => handleSelectTone('email')}
+              aria-pressed={tone === 'email'}
+              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                tone === 'email'
+                  ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
+                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
               }`}
             >
               <Mail className="h-3.5 w-3.5" aria-hidden="true" />
@@ -199,291 +236,370 @@ export default function ClientQuestions({
             </button>
           </div>
 
-          <button
-            type="button"
-            onClick={() => setShowPreview((prev) => !prev)}
-            className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-medium text-slate-700 transition hover:bg-slate-50 focus:outline-none focus:ring-2 focus:ring-blue-600/30 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-          >
-            {showPreview ? (
-              <>
-                <EyeOff className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Hide Preview</span>
-              </>
-            ) : (
-              <>
-                <Eye className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Preview</span>
-              </>
-            )}
-          </button>
-
+          {/* Primary Copy CTA */}
           <button
             type="button"
             onClick={handleCopyMessage}
-            className="inline-flex items-center gap-1.5 rounded-lg bg-slate-900 px-3 py-1.5 text-xs font-semibold text-white shadow-xs transition hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 focus:ring-offset-1 dark:bg-blue-600 dark:hover:bg-blue-500 dark:focus:ring-offset-slate-900"
+            className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3.5 text-[13px] font-medium text-white transition hover:bg-zinc-800 focus:outline-none focus:ring-2 focus:ring-zinc-900/20 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
           >
             {copied ? (
               <>
-                <Check className="h-3.5 w-3.5 text-emerald-400 dark:text-emerald-200" aria-hidden="true" />
-                <span>Copied!</span>
+                <Check
+                  className="h-3.5 w-3.5 text-emerald-400 dark:text-emerald-600"
+                  aria-hidden="true"
+                />
+                <span>Copied</span>
               </>
             ) : (
               <>
                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
-                <span>Copy {format === 'whatsapp' ? 'WhatsApp' : 'Email'}</span>
+                <span>
+                  Copy {tone === 'whatsapp' ? 'WhatsApp reply' : 'Email'}
+                </span>
               </>
             )}
           </button>
         </div>
-      </div>
 
-      {/* Optional Formatted Message Preview */}
-      {showPreview && (
-        <div className="mt-3 rounded-lg border border-slate-200 bg-slate-50 p-3 dark:border-slate-700 dark:bg-slate-950/60">
-          <div className="mb-1.5 flex items-center justify-between">
-            <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500 dark:text-slate-400">
-              {format === 'whatsapp' ? 'WhatsApp Reply Preview' : 'Email Draft Preview'}
+        {/* Priority-Labeled Optional Group Toggles (Default OFF to keep first reply short) */}
+        <div className="flex flex-wrap items-center gap-2 border-b border-zinc-100 bg-zinc-50/60 px-5 py-2.5 dark:border-zinc-800/80 dark:bg-zinc-950/40">
+          <span className="text-xs font-medium text-zinc-500 dark:text-zinc-400">
+            Add to reply:
+          </span>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={includeSetupContent}
+            onClick={onToggleSetupContent}
+            title="Important before kickoff: logo, text/photos, domain, hosting & revisions."
+            className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-zinc-900/15 dark:focus:ring-zinc-100/20 ${
+              includeSetupContent
+                ? 'border-amber-300 bg-amber-50 text-amber-900 dark:border-amber-700/70 dark:bg-amber-950/50 dark:text-amber-200'
+                : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-200'
+            }`}
+          >
+            <span
+              className={`inline-flex h-3.5 w-6 items-center rounded-full p-0.5 transition-colors ${
+                includeSetupContent
+                  ? 'bg-amber-500'
+                  : 'bg-zinc-200 dark:bg-zinc-700'
+              }`}
+              aria-hidden="true"
+            >
+              <span
+                className={`h-2.5 w-2.5 rounded-full bg-white shadow-xs transition-transform ${
+                  includeSetupContent ? 'translate-x-2.5' : 'translate-x-0'
+                }`}
+              />
+            </span>
+            <span>Setup &amp; Content</span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-amber-100/80 px-1.5 py-0.5 text-[10px] font-medium leading-none text-amber-800 dark:bg-amber-900/40 dark:text-amber-300">
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-amber-500"
+                aria-hidden="true"
+              />
+              <span>Important</span>
+            </span>
+            {p2Count > 0 && (
+              <span className="font-mono text-[11px] tabular-nums opacity-70">
+                {p2Count}
+              </span>
+            )}
+          </button>
+
+          <button
+            type="button"
+            role="switch"
+            aria-checked={includeDesignRefs}
+            onClick={onToggleDesignRefs}
+            title="Nice to know: reference websites, Figma links, or visual style."
+            className={`inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-xs font-medium transition focus:outline-none focus:ring-2 focus:ring-zinc-900/15 dark:focus:ring-zinc-100/20 ${
+              includeDesignRefs
+                ? 'border-zinc-400 bg-zinc-100 text-zinc-900 dark:border-zinc-600 dark:bg-zinc-800 dark:text-zinc-100'
+                : 'border-zinc-200 bg-white text-zinc-600 hover:border-zinc-300 hover:text-zinc-900 dark:border-zinc-800 dark:bg-zinc-900 dark:text-zinc-400 dark:hover:border-zinc-700 dark:hover:text-zinc-200'
+            }`}
+          >
+            <span
+              className={`inline-flex h-3.5 w-6 items-center rounded-full p-0.5 transition-colors ${
+                includeDesignRefs
+                  ? 'bg-zinc-800 dark:bg-zinc-200'
+                  : 'bg-zinc-200 dark:bg-zinc-700'
+              }`}
+              aria-hidden="true"
+            >
+              <span
+                className={`h-2.5 w-2.5 rounded-full bg-white shadow-xs transition-transform dark:bg-zinc-950 ${
+                  includeDesignRefs ? 'translate-x-2.5' : 'translate-x-0'
+                }`}
+              />
+            </span>
+            <span>Design References</span>
+            <span className="inline-flex items-center gap-1 rounded-full bg-zinc-100 px-1.5 py-0.5 text-[10px] font-medium leading-none text-zinc-600 dark:bg-zinc-800 dark:text-zinc-400">
+              <span
+                className="h-1.5 w-1.5 rounded-full bg-zinc-400"
+                aria-hidden="true"
+              />
+              <span>Nice to know</span>
+            </span>
+            {p3Count > 0 && (
+              <span className="font-mono text-[11px] tabular-nums opacity-70">
+                {p3Count}
+              </span>
+            )}
+          </button>
+        </div>
+
+        {/* Live Formatted Message Preview */}
+        <div className="p-5">
+          <div className="rounded-xl border border-zinc-200/70 bg-zinc-50/80 p-4 dark:border-zinc-800 dark:bg-zinc-950/60">
+            <pre className="whitespace-pre-wrap font-sans text-sm leading-relaxed text-zinc-800 dark:text-zinc-200">
+              {formattedMessage}
+            </pre>
+          </div>
+        </div>
+      </section>
+
+      {/* 2. Editable & Toggleable Questions List */}
+      <section
+        aria-label="Questions included in reply"
+        className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white dark:border-zinc-800/80 dark:bg-zinc-900"
+      >
+        <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
+          <div className="flex items-center gap-2">
+            <h3 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+              Questions included
+            </h3>
+            <span className="font-mono text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
+              {includedQuestions.length} of {questions.length}
             </span>
           </div>
-          <pre className="whitespace-pre-wrap font-sans text-xs leading-relaxed text-slate-800 dark:text-slate-200">
-            {formattedMessage}
-          </pre>
+          <span className="hidden text-xs text-zinc-400 sm:inline dark:text-zinc-500">
+            Check, edit, or toggle groups to customize the reply above
+          </span>
         </div>
-      )}
 
-      {/* Add Question Toggle */}
-      <div className="mt-3 flex items-center justify-between">
-        <p className="text-[11px] text-slate-500 dark:text-slate-400">
-          Edit or remove any question below — the copied reply updates automatically.
-        </p>
-        <button
-          type="button"
-          onClick={() => setIsAdding((prev) => !prev)}
-          className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-700 transition hover:border-blue-400 hover:bg-blue-50/50 hover:text-blue-700 focus:outline-none focus:ring-2 focus:ring-blue-600/30 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:border-blue-500"
-        >
-          {isAdding ? (
-            <>
-              <X className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Close</span>
-            </>
-          ) : (
-            <>
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add Question</span>
-            </>
-          )}
-        </button>
-      </div>
+        {sortedQuestions.length === 0 ? (
+          <p className="px-5 py-6 text-center text-[13px] text-zinc-500 dark:text-zinc-400">
+            No open questions right now. Add your own below if needed.
+          </p>
+        ) : (
+          <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
+            {sortedQuestions.map((q) => {
+              const isEditing = editingId === q.id;
+              const isGroupOn = isPriorityGroupActive(q.priority);
+              const isIncluded = isGroupOn && !excludedSet.has(q.id);
+              const clauseIds = extractClauseIds(q.sourceRef);
+              const meta = PRIORITY_META[q.priority];
+              const cleanText =
+                sanitizeClientQuestionText(q.question) || q.question;
 
-      {/* Add Question Form */}
-      {isAdding && (
-        <form
-          onSubmit={handleCreateCustom}
-          className="mt-3 rounded-lg border border-blue-200 bg-blue-50/50 p-3 dark:border-blue-900/70 dark:bg-blue-950/25"
-        >
-          <div className="flex flex-col gap-2 sm:flex-row sm:items-center">
-            <select
-              value={newPriority}
-              onChange={(e) => setNewPriority(e.target.value as QuestionPriority)}
-              aria-label="New question priority"
-              className="rounded-lg border border-slate-300 bg-white px-2.5 py-1.5 text-xs font-semibold text-slate-800 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            >
-              <option value="P1">P1 Blocker</option>
-              <option value="P2">P2 Important</option>
-              <option value="P3">P3 Polish</option>
-            </select>
+              if (isEditing) {
+                return (
+                  <li
+                    key={q.id}
+                    className="bg-zinc-50/70 px-5 py-3.5 dark:bg-zinc-950/40"
+                  >
+                    <div className="space-y-2.5">
+                      <textarea
+                        rows={2}
+                        autoFocus
+                        value={editQuestionText}
+                        onChange={(e) => setEditQuestionText(e.target.value)}
+                        onKeyDown={(e) => {
+                          if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
+                            e.preventDefault();
+                            handleSaveEdit(q.id);
+                          } else if (e.key === 'Escape') {
+                            e.preventDefault();
+                            setEditingId(null);
+                          }
+                        }}
+                        className="w-full resize-y rounded-lg border border-zinc-300 bg-white px-3 py-2 text-sm text-zinc-900 focus:border-zinc-500 focus:outline-none focus:ring-2 focus:ring-zinc-900/10 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-100"
+                      />
 
-            <input
-              type="text"
-              autoFocus
-              required
-              value={newQuestionText}
-              onChange={(e) => setNewQuestionText(e.target.value)}
-              placeholder="Write a clarification question for the client..."
-              className="w-full flex-1 rounded-lg border border-slate-300 bg-white px-3 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-            />
-
-            <button
-              type="submit"
-              className="inline-flex items-center justify-center gap-1 rounded-lg bg-slate-900 px-3.5 py-1.5 text-xs font-semibold text-white transition hover:bg-slate-800 focus:outline-none focus:ring-2 focus:ring-blue-600 dark:bg-blue-600 dark:hover:bg-blue-500"
-            >
-              <Plus className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Add</span>
-            </button>
-          </div>
-        </form>
-      )}
-
-      {/* P1 / P2 / P3 Sections */}
-      {questions.length === 0 ? (
-        <p className="mt-3 rounded-lg border border-dashed border-slate-200 px-3 py-4 text-center text-xs text-slate-500 dark:border-slate-800 dark:text-slate-400">
-          No open client questions remaining.
-        </p>
-      ) : (
-        <div className="mt-4 space-y-4">
-          {PRIORITY_GROUPS.map((group) => {
-            const bucket = questions.filter((q) => q.priority === group.priority);
-            if (bucket.length === 0) return null;
-
-            return (
-              <div key={group.priority} className="space-y-2">
-                <div className="flex flex-wrap items-center justify-between gap-2">
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`inline-flex items-center gap-1 rounded-full border px-2.5 py-0.5 text-[11px] font-bold ${group.badgeClasses}`}
-                    >
-                      {renderPriorityIcon(group.priority)}
-                      {group.label}
-                    </span>
-                    <span className="font-mono text-[11px] text-slate-500 dark:text-slate-400">
-                      ({bucket.length})
-                    </span>
-                  </div>
-                  <span className="text-[11px] text-slate-500 dark:text-slate-400">
-                    {group.subtitle}
-                  </span>
-                </div>
-
-                <ul className="space-y-2">
-                  {bucket.map((q) => {
-                    const isEditing = editingId === q.id;
-                    const clauseIds = extractClauseIds(q.sourceRef);
-
-                    if (isEditing) {
-                      return (
-                        <li
-                          key={q.id}
-                          className="rounded-lg border border-blue-400 bg-blue-50/40 p-3 dark:border-blue-600 dark:bg-blue-950/30"
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <select
+                          value={editPriority}
+                          onChange={(e) =>
+                            setEditPriority(e.target.value as QuestionPriority)
+                          }
+                          aria-label="Question importance"
+                          className="rounded-lg border border-zinc-200 bg-white px-2.5 py-1 text-xs font-medium text-zinc-700 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
                         >
-                          <div className="flex flex-col gap-2">
-                            <div className="flex flex-wrap items-center gap-2">
-                              <select
-                                value={editPriority}
-                                onChange={(e) =>
-                                  setEditPriority(e.target.value as QuestionPriority)
-                                }
-                                aria-label="Edit question priority"
-                                className="rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-semibold text-slate-800 focus:border-blue-600 focus:outline-none dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                              >
-                                <option value="P1">P1 Blocker</option>
-                                <option value="P2">P2 Important</option>
-                                <option value="P3">P3 Polish</option>
-                              </select>
-                            </div>
+                          <option value="P1">Must ask</option>
+                          <option value="P2">Important</option>
+                          <option value="P3">Nice to know</option>
+                        </select>
 
-                            <textarea
-                              rows={2}
-                              autoFocus
-                              value={editQuestionText}
-                              onChange={(e) => setEditQuestionText(e.target.value)}
-                              onKeyDown={(e) => {
-                                if ((e.metaKey || e.ctrlKey) && e.key === 'Enter') {
-                                  e.preventDefault();
-                                  handleSaveEdit(q.id);
-                                } else if (e.key === 'Escape') {
-                                  e.preventDefault();
-                                  setEditingId(null);
-                                }
-                              }}
-                              className="w-full rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs text-slate-900 focus:border-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-600/20 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
-                            />
-
-                            <div className="flex items-center gap-1.5">
-                              <button
-                                type="button"
-                                onClick={() => handleSaveEdit(q.id)}
-                                className="inline-flex items-center gap-1 rounded-lg bg-emerald-600 px-3 py-1 text-xs font-semibold text-white transition hover:bg-emerald-700 focus:outline-none focus:ring-2 focus:ring-emerald-500"
-                              >
-                                <Check className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>Save</span>
-                              </button>
-                              <button
-                                type="button"
-                                onClick={() => setEditingId(null)}
-                                className="inline-flex items-center gap-1 rounded-lg border border-slate-300 bg-white px-2.5 py-1 text-xs font-medium text-slate-700 transition hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-800 dark:text-slate-200 dark:hover:bg-slate-700"
-                              >
-                                <X className="h-3.5 w-3.5" aria-hidden="true" />
-                                <span>Cancel</span>
-                              </button>
-                            </div>
-                          </div>
-                        </li>
-                      );
-                    }
-
-                    return (
-                      <li
-                        key={q.id}
-                        className="rounded-lg border border-slate-200 bg-slate-50/40 p-3 transition hover:border-slate-300 dark:border-slate-800 dark:bg-slate-950/40 dark:hover:border-slate-700"
-                      >
-                        <div className="flex items-start justify-between gap-3">
-                          <div className="min-w-0 flex-1">
-                            <p className="text-sm font-medium leading-snug text-slate-900 dark:text-slate-100">
-                              {q.question}
-                            </p>
-
-                            <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                              <span className="rounded bg-slate-100 px-1.5 py-0.5 text-[10px] font-medium text-slate-600 dark:bg-slate-800 dark:text-slate-300">
-                                {q.categoryLabel}
-                              </span>
-
-                              {q.fromTriageId && (
-                                <span className="rounded border border-purple-200 bg-purple-50 px-1.5 py-0.5 text-[10px] font-semibold text-purple-800 dark:border-purple-800 dark:bg-purple-950/60 dark:text-purple-300">
-                                  Added from HITL Triage
-                                </span>
-                              )}
-
-                              {clauseIds.length > 0 ? (
-                                clauseIds.map((cid) => (
-                                  <button
-                                    key={cid}
-                                    type="button"
-                                    onClick={() =>
-                                      onSpotlightClauses([cid], 'Unclear')
-                                    }
-                                    className="rounded bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-white transition hover:bg-blue-600 focus:outline-none focus:ring-2 focus:ring-blue-500 dark:bg-slate-700 dark:hover:bg-blue-600"
-                                  >
-                                    [C{cid}]
-                                  </button>
-                                ))
-                              ) : q.sourceRef ? (
-                                <span className="font-mono text-[10px] text-slate-500 dark:text-slate-400">
-                                  {q.sourceRef}
-                                </span>
-                              ) : null}
-                            </div>
-                          </div>
-
-                          <div className="flex shrink-0 items-center gap-1">
-                            <button
-                              type="button"
-                              onClick={() => handleStartEdit(q)}
-                              aria-label="Edit question"
-                              title="Edit question"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 transition hover:bg-slate-200/70 hover:text-slate-900 focus:outline-none focus:ring-2 focus:ring-blue-500/30 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-100"
-                            >
-                              <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                            <button
-                              type="button"
-                              onClick={() => onDeleteQuestion(q.id)}
-                              aria-label="Remove question"
-                              title="Remove question"
-                              className="inline-flex h-6 w-6 items-center justify-center rounded text-slate-500 transition hover:bg-rose-100 hover:text-rose-700 focus:outline-none focus:ring-2 focus:ring-rose-500/30 dark:text-slate-400 dark:hover:bg-rose-950/60 dark:hover:text-rose-300"
-                            >
-                              <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
-                            </button>
-                          </div>
+                        <div className="flex items-center gap-1.5">
+                          <button
+                            type="button"
+                            onClick={() => handleSaveEdit(q.id)}
+                            className="inline-flex h-8 items-center gap-1 rounded-lg bg-zinc-900 px-3 text-xs font-medium text-white transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+                          >
+                            <Check className="h-3.5 w-3.5" aria-hidden="true" />
+                            <span>Save</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setEditingId(null)}
+                            aria-label="Cancel edit"
+                            className="inline-flex h-8 w-8 items-center justify-center rounded-lg text-zinc-500 transition hover:bg-zinc-200/70 hover:text-zinc-900 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                          >
+                            <X className="h-3.5 w-3.5" aria-hidden="true" />
+                          </button>
                         </div>
-                      </li>
-                    );
-                  })}
-                </ul>
-              </div>
-            );
-          })}
-        </div>
-      )}
-    </section>
+                      </div>
+                    </div>
+                  </li>
+                );
+              }
+
+              return (
+                <li
+                  key={q.id}
+                  className={`group px-5 py-3.5 transition ${
+                    isIncluded
+                      ? 'hover:bg-zinc-50/70 dark:hover:bg-zinc-800/30'
+                      : 'bg-zinc-50/40 opacity-60 dark:bg-zinc-950/20'
+                  }`}
+                >
+                  <div className="flex items-start gap-3">
+                    <input
+                      id={`q-include-${q.id}`}
+                      type="checkbox"
+                      checked={isIncluded}
+                      onChange={() => onToggleQuestionIncluded(q)}
+                      aria-label={`Include question in reply: ${cleanText}`}
+                      className="mt-1 h-4 w-4 shrink-0 cursor-pointer rounded border-zinc-300 accent-zinc-900 focus:ring-2 focus:ring-zinc-900/20 dark:border-zinc-600 dark:accent-zinc-100"
+                    />
+
+                    <div className="min-w-0 flex-1">
+                      <p
+                        className={`text-sm leading-snug ${
+                          isIncluded
+                            ? 'text-zinc-900 dark:text-zinc-100'
+                            : isGroupOn
+                              ? 'text-zinc-500 line-through dark:text-zinc-400'
+                              : 'text-zinc-500 dark:text-zinc-400'
+                        }`}
+                      >
+                        {cleanText}
+                      </p>
+
+                      <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onUpdateQuestion(q.id, {
+                              question: q.question,
+                              priority: meta.next,
+                            })
+                          }
+                          title="Click to change priority"
+                          className="inline-flex items-center gap-1.5 rounded-md px-1.5 py-0.5 text-[11px] font-medium text-zinc-500 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                        >
+                          <span
+                            className={`h-1.5 w-1.5 rounded-full ${meta.dot}`}
+                            aria-hidden="true"
+                          />
+                          <span>{meta.label}</span>
+                        </button>
+
+                        {!isGroupOn && (
+                          <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
+                            Off by default — check or toggle above to include
+                          </span>
+                        )}
+                      </div>
+                    </div>
+
+                    {/* Hover-Revealed Actions */}
+                    <div className="flex shrink-0 items-center gap-0.5 opacity-100 transition sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-within:opacity-100">
+                      {clauseIds.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() =>
+                            onSpotlightClauses(clauseIds, 'Unclear')
+                          }
+                          aria-label="Highlight in client message"
+                          title="Highlight in client message"
+                          className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-700 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-200"
+                        >
+                          <Quote className="h-3.5 w-3.5" aria-hidden="true" />
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        onClick={() => handleStartEdit(q)}
+                        aria-label="Edit question"
+                        title="Edit"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-zinc-100 hover:text-zinc-900 dark:text-zinc-500 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                      >
+                        <Pencil className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => onDeleteQuestion(q.id)}
+                        aria-label="Remove question"
+                        title="Remove"
+                        className="inline-flex h-7 w-7 items-center justify-center rounded-lg text-zinc-400 transition hover:bg-rose-50 hover:text-rose-600 dark:text-zinc-500 dark:hover:bg-rose-950/50 dark:hover:text-rose-400"
+                      >
+                        <Trash2 className="h-3.5 w-3.5" aria-hidden="true" />
+                      </button>
+                    </div>
+                  </div>
+                </li>
+              );
+            })}
+          </ul>
+        )}
+
+        {/* Quick Inline Add Row */}
+        <form
+          onSubmit={handleQuickAdd}
+          className="flex flex-wrap items-center gap-2 border-t border-zinc-100 px-5 py-3 dark:border-zinc-800/80"
+        >
+          <Plus
+            className="h-4 w-4 shrink-0 text-zinc-400 dark:text-zinc-500"
+            aria-hidden="true"
+          />
+          <label htmlFor="quick-add-question" className="sr-only">
+            Add your own question
+          </label>
+          <input
+            id="quick-add-question"
+            type="text"
+            value={newQuestionText}
+            onChange={(e) => setNewQuestionText(e.target.value)}
+            placeholder="Add your own question and press Enter…"
+            className="min-w-[180px] flex-1 bg-transparent text-sm text-zinc-900 placeholder:text-zinc-400 focus:outline-none dark:text-zinc-100 dark:placeholder:text-zinc-500"
+          />
+          {newQuestionText.trim().length > 0 && (
+            <div className="flex items-center gap-2">
+              <select
+                value={newPriority}
+                onChange={(e) =>
+                  setNewPriority(e.target.value as QuestionPriority)
+                }
+                aria-label="New question importance"
+                className="rounded-lg border border-zinc-200 bg-white px-2 py-1 text-xs font-medium text-zinc-700 focus:border-zinc-400 focus:outline-none dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200"
+              >
+                <option value="P1">Must ask</option>
+                <option value="P2">Important</option>
+                <option value="P3">Nice to know</option>
+              </select>
+              <button
+                type="submit"
+                className="rounded-lg bg-zinc-900 px-3 py-1 text-xs font-medium text-white transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+              >
+                Add
+              </button>
+            </div>
+          )}
+        </form>
+      </section>
+    </div>
   );
 }

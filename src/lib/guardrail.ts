@@ -1,10 +1,11 @@
+import { stripWhatsAppLinePrefix } from './hinglish';
 import {
   BriefQuestionContext,
   buildContextualPillarQuestion,
   doesQuestionCoverPillar,
-  getPresetById,
   isPillarSatisfied,
   PILLAR_QUESTION_COVERAGE_PATTERNS,
+  resolveActivePillars,
 } from './presets';
 import { hasRevisionTrap, scanRevisionTraps } from './tokenizer';
 import {
@@ -13,9 +14,11 @@ import {
   ClientQuestion,
   DeliverableItem,
   ExtractedRequirement,
+  HinglishSignals,
   IndexedClause,
   MissingDecision,
   PresetId,
+  PresetPillarRule,
   QuestionPriority,
   RequirementCategory,
   RequirementStatus,
@@ -49,6 +52,8 @@ export interface RawQuestionInput {
 
 export interface GuardrailInput {
   presetId: PresetId;
+  customPillars?: PresetPillarRule[];
+  hinglishSignals?: HinglishSignals;
   clauses: IndexedClause[];
   vagueHits: VagueTermHit[];
   rawRequirements: RawRequirementInput[];
@@ -77,7 +82,9 @@ export type QuestionTopicKey =
   | 'payment_gateway'
   | 'shipping_rules'
   | 'catalog_inventory'
-  | 'data_ownership';
+  | 'data_ownership'
+  | 'booking_rules'
+  | 'confirmations_reminders';
 
 export const DEFAULT_HITL_REASON =
   'Tentative request — decide whether to include this now or ask the client first.';
@@ -110,7 +117,7 @@ const CLIENT_PREREQUISITE_PATTERNS: RegExp[] = [
  * Strict P1 technical & schedule blockers: ALWAYS locked to P1 (even if AI emitted P2 or P3).
  */
 const STRICT_P1_BLOCKER_REGEX =
-  /\b(?:auth(?:entication|orization)?|login|log\s*in|sign[- ]?in|oauth|magic\s+link|rbac|roles?|permissions?|payment(?:s)?|billing|subscription(?:s)?|gateway|invoic(?:e|es|ing)|razorpay|stripe|paypal|merchant\s+account|migration|migrate|deadline|launch\s+date|target\s+date)\b/i;
+  /\b(?:auth(?:entication|orization)?|login|log\s*in|sign[- ]?in|oauth|magic\s+link|rbac|roles?|permissions?|payment(?:s)?|billing|subscription(?:s)?|gateway|invoic(?:e|es|ing)|razorpay|stripe|paypal|merchant\s+account|kyc|migration|migrate|deadline|launch\s+date|target\s+date)\b/i;
 
 /**
  * Broad P1 architectural & scope blockers: NEVER allowed in P3 (promoted to P1 from P3).
@@ -252,6 +259,7 @@ const CURATED_FEATURE_PATTERNS: Array<{ pattern: RegExp; label?: string }> = [
   { pattern: /\bclass\s+booking\b/i },
   { pattern: /\bsession\s+booking\b/i },
   { pattern: /\bappointment\s+booking(?:\s+form)?\b/i },
+  { pattern: /\bslot\s+booking\b/i },
   { pattern: /\btable\s+booking\b/i },
   { pattern: /\bonline\s+booking\b/i },
   { pattern: /\bbooking\s+(?:calendar|form)\b/i },
@@ -273,7 +281,7 @@ const CURATED_FEATURE_PATTERNS: Array<{ pattern: RegExp; label?: string }> = [
   { pattern: /\bsms\s+reminders?\b/i },
   { pattern: /\bcalendar\s+sync\b/i },
   { pattern: /\bcsv\s+export\b/i },
-  { pattern: /\bpdf\s+(?:generation|reports?|invoices?)\b/i },
+  { pattern: /\bpdf\s+(?:generation|reports?|invoices?|confirmations?|receipts?)\b/i },
   { pattern: /\badmin\s+(?:panel|dashboard)\b/i },
   { pattern: /\bclient\s+portal\b/i },
   { pattern: /\bmember\s+portal\b/i },
@@ -438,18 +446,18 @@ function classifyPrerequisite(text: string): PrerequisiteMeta {
   }
 
   if (
-    /\b(?:payment|stripe|razorpay|paypal|merchant|billing|bank)\b/i.test(text)
+    /\b(?:payment|stripe|razorpay|paypal|merchant|billing|bank|kyc)\b/i.test(text)
   ) {
     return {
       slug: 'payment_account_access',
-      label: 'Client Dependency: Payment Account & Credentials',
+      label: 'Client Dependency: Payment Account & KYC Readiness',
       priority: 'P1',
       categoryLabel: 'Scope & Deadline',
       topic: 'payment_gateway',
       coverageRegex:
-        /\b(?:payment|merchant|stripe|razorpay|paypal)\b[^?]{0,80}\b(?:access|account|credentials?|login|verify|ready)\b/i,
+        /\b(?:payment|merchant|stripe|razorpay|paypal|kyc)\b[^?]{0,80}\b(?:access|account|credentials?|login|verify|ready|approved|pending)\b/i,
       buildQuestion: () =>
-        'Can you confirm you have login access to your payment account before we start?',
+        'Can you confirm your payment gateway KYC and account access are ready before we start?',
     };
   }
 
@@ -491,21 +499,38 @@ function classifyPrerequisite(text: string): PrerequisiteMeta {
 export function calculateClarityScore(
   requirements: ExtractedRequirement[],
   missingDecisions: MissingDecision[],
-  presetId: PresetId
+  presetId: PresetId,
+  customPillars?: PresetPillarRule[]
 ): ClarityScoreBreakdown {
-  const preset = getPresetById(presetId);
-  const totalPillars = preset.pillars.length;
-  const presetPillarKeys = new Set(preset.pillars.map((p) => p.key));
+  const activePillars = resolveActivePillars(presetId, customPillars);
+  const totalPillars = activePillars.length;
+  const presetPillarMap = new Map(activePillars.map((p) => [p.key, p]));
 
-  const unresolvedPresetPillars = missingDecisions.filter(
-    (m) => !m.isResolved && presetPillarKeys.has(m.pillarKey)
-  ).length;
+  const unresolvedPresetKeys = new Set(
+    missingDecisions
+      .filter((m) => !m.isResolved && presetPillarMap.has(m.pillarKey))
+      .map((m) => m.pillarKey)
+  );
+  const unresolvedPresetPillars = unresolvedPresetKeys.size;
   const unresolvedDependencies = missingDecisions.filter(
-    (m) => !m.isResolved && !presetPillarKeys.has(m.pillarKey)
+    (m) => !m.isResolved && !presetPillarMap.has(m.pillarKey)
   ).length;
 
   const missingBlockers = unresolvedPresetPillars + unresolvedDependencies;
   const confirmedPillars = Math.max(0, totalPillars - unresolvedPresetPillars);
+
+  let totalWeight = 0;
+  let confirmedWeight = 0;
+  for (const pillar of activePillars) {
+    const w =
+      typeof pillar.weight === 'number' && Number.isFinite(pillar.weight)
+        ? Math.max(1, Math.min(5, pillar.weight))
+        : 1;
+    totalWeight += w;
+    if (!unresolvedPresetKeys.has(pillar.key)) {
+      confirmedWeight += w;
+    }
+  }
 
   const unclearCount = requirements.filter((r) => r.status === 'Unclear').length;
   const pendingTriageCount = requirements.filter(
@@ -518,7 +543,7 @@ export function calculateClarityScore(
   ).length;
 
   const pillarPoints =
-    totalPillars > 0 ? (confirmedPillars / totalPillars) * 70 : 0;
+    totalWeight > 0 ? (confirmedWeight / totalWeight) * 70 : 0;
   const unclearPenalty = Math.min(20, unclearCount * 5);
   const triagePenalty = Math.min(10, pendingTriageCount * 5);
   const dependencyPenalty = Math.min(10, unresolvedDependencies * 4);
@@ -915,7 +940,8 @@ function enforceQuestionPriorityFloor(
       return (
         (m.pillarKey === 'payment_gateway' ||
           m.pillarKey === 'auth_roles' ||
-          m.pillarKey === 'deadline') &&
+          m.pillarKey === 'deadline' ||
+          m.pillarKey === 'booking_rules') &&
         doesQuestionCoverPillar(question, m.pillarKey, sourceRef)
       );
     });
@@ -961,6 +987,10 @@ function pillarKeyToTopic(pillarKey: string): QuestionTopicKey | null {
       return 'catalog_inventory';
     case 'data_ownership':
       return 'data_ownership';
+    case 'booking_rules':
+      return 'booking_rules';
+    case 'confirmations_reminders':
+      return 'confirmations_reminders';
     default:
       return null;
   }
@@ -1042,6 +1072,15 @@ export function classifyQuestionTopic(
     if (refLower.includes('database, api') || refLower.includes('data_ownership')) {
       return 'data_ownership';
     }
+    if (refLower.includes('booking slots') || refLower.includes('booking_rules')) {
+      return 'booking_rules';
+    }
+    if (
+      refLower.includes('confirmations, reminders') ||
+      refLower.includes('confirmations_reminders')
+    ) {
+      return 'confirmations_reminders';
+    }
   }
 
   const orderedTopicChecks: Array<{
@@ -1053,6 +1092,8 @@ export function classifyQuestionTopic(
     { topic: 'shipping_rules', pillarKey: 'shipping_rules' },
     { topic: 'catalog_inventory', pillarKey: 'catalog_inventory' },
     { topic: 'data_ownership', pillarKey: 'data_ownership' },
+    { topic: 'booking_rules', pillarKey: 'booking_rules' },
+    { topic: 'confirmations_reminders', pillarKey: 'confirmations_reminders' },
     { topic: 'visual_references', pillarKey: 'visual_references' },
     { topic: 'deadline', pillarKey: 'deadline' },
     { topic: 'hosting_revisions', pillarKey: 'definition_of_done' },
@@ -1328,13 +1369,17 @@ function scoreQuestionSpecificity(
  * 5. Blocks subjective deadlines & conditional phrasing from Confirmed scope; sanitizes HITL reason strings.
  * 6. Enforces multi-decision pillar satisfaction so broad single-keyword matches don't resolve complex pillars.
  * 7. Ensures pre-scanned vague terms are surfaced in Unclear.
- * 8. Audits all Preset Pillars and injects any unaddressed pillar + detected client dependencies as 'To be confirmed'.
+ * 8. Audits all active Preset Pillars and injects any unaddressed pillar + detected client dependencies as 'To be confirmed'.
  * 9. Normalizes & deduplicates Deliverables Checklist across Pass 1 + HITL (kept backwards-compatible).
  * 10. Normalizes, topic-deduplicates, and prioritizes Client Questions (P1 -> P2 -> P3, max 8).
  */
 export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
-  const preset = getPresetById(input.presetId);
-  const validPillarKeys = new Set(preset.pillars.map((p) => p.key));
+  const activePillars = resolveActivePillars(
+    input.presetId,
+    input.customPillars
+  );
+  const activePillarMap = new Map(activePillars.map((p) => [p.key, p]));
+  const validPillarKeys = new Set(activePillars.map((p) => p.key));
   const clauseMap = new Map<number, IndexedClause>(
     input.clauses.map((c) => [c.id, c])
   );
@@ -1379,6 +1424,20 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
     registerPrerequisite(clause.text, [clause.id]);
   }
 
+  if (input.hinglishSignals?.pendingCues) {
+    for (const cue of input.hinglishSignals.pendingCues) {
+      if (cue.category === 'kyc_payment') {
+        registerPrerequisite(`Payment / KYC pending: ${cue.clauseText}`, [
+          cue.clauseId,
+        ]);
+      } else if (cue.category === 'domain_hosting') {
+        registerPrerequisite(`Domain / hosting access pending: ${cue.clauseText}`, [
+          cue.clauseId,
+        ]);
+      }
+    }
+  }
+
   let reqCounter = 1;
 
   for (const raw of input.rawRequirements) {
@@ -1401,6 +1460,11 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
 
     const quotes = validIds.map((id) => clauseMap.get(id)!.text);
     const combinedQuoteText = quotes.join(' ');
+    const cleanedQuoteText =
+      quotes
+        .map((q) => stripWhatsAppLinePrefix(q).cleaned)
+        .join(' ')
+        .trim() || combinedQuoteText;
 
     // Invariant 2: Route unverified client prerequisites out of HITL & Deliverables
     const matchesClientPrerequisite =
@@ -1408,10 +1472,10 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
       (validIds.length > 0 &&
         validIds.every((id) => prerequisiteClauseIds.has(id))) ||
       (raw.status === 'Needs_User_Call' &&
-        isClientPrerequisite(combinedQuoteText));
+        isClientPrerequisite(cleanedQuoteText));
 
     if (matchesClientPrerequisite) {
-      registerPrerequisite(combinedQuoteText || statement, validIds);
+      registerPrerequisite(cleanedQuoteText || statement, validIds);
       auditLog.push({
         originalStatement: statement,
         action: 'stripped',
@@ -1433,7 +1497,7 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
     const isRevisionTrap =
       validIds.some((id) => revisionTrapClauseIds.has(id)) ||
       hasRevisionTrap(statement) ||
-      hasRevisionTrap(combinedQuoteText);
+      hasRevisionTrap(cleanedQuoteText);
 
     if (isRevisionTrap && status === 'Confirmed') {
       const originalStatement = statement;
@@ -1464,11 +1528,11 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
       }
     }
 
-    // Invariant 2b: Block vague urgency ("ASAP", "quickly") from falsely satisfying the Deadline pillar
+    // Invariant 2b: Block vague urgency ("ASAP", "quickly", "jaldi") from falsely satisfying the Deadline pillar
     if (
       status === 'Confirmed' &&
       (pillarKey === 'deadline' || raw.category === 'Timeline') &&
-      !CONCRETE_TIME_ANCHOR_REGEX.test(combinedQuoteText)
+      !CONCRETE_TIME_ANCHOR_REGEX.test(cleanedQuoteText)
     ) {
       status = 'Unclear';
       pillarKey = undefined;
@@ -1508,7 +1572,11 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
     if (
       status === 'Confirmed' &&
       pillarKey &&
-      !isPillarSatisfied(pillarKey, combinedQuoteText)
+      !isPillarSatisfied(
+        pillarKey,
+        cleanedQuoteText,
+        activePillarMap.get(pillarKey)
+      )
     ) {
       const rejectedPillar = pillarKey;
       pillarKey = undefined;
@@ -1633,7 +1701,7 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
   );
 
   const missingDecisions: MissingDecision[] = [];
-  for (const pillar of preset.pillars) {
+  for (const pillar of activePillars) {
     if (!confirmedPillarKeys.has(pillar.key)) {
       missingDecisions.push({
         id: `missing-${pillar.key}`,
@@ -1749,7 +1817,7 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
 
   // Step 7: Normalize, Topic-Deduplicate & Prioritize Client Questions (P1 -> P2 -> P3, max 8)
   const briefContext = extractBriefContext(
-    preset.id,
+    input.presetId,
     input.clauses,
     requirements,
     input.vagueHits
@@ -1951,7 +2019,7 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
 
   for (const missing of orderedMissing) {
     if (trackedQuestions.length >= 8) break;
-    const pillarRule = preset.pillars.find((p) => p.key === missing.pillarKey);
+    const pillarRule = activePillarMap.get(missing.pillarKey);
     if (!pillarRule) continue;
 
     // Never ask a fallback question for something already answered concretely in confirmed client text
@@ -2000,7 +2068,8 @@ export function applyGuardrails(input: GuardrailInput): GuardrailOutput {
   const clarity = calculateClarityScore(
     requirements,
     missingDecisions,
-    preset.id
+    input.presetId,
+    activePillars
   );
 
   return {

@@ -4,20 +4,27 @@ import {
   RawQuestionInput,
   RawRequirementInput,
 } from './guardrail';
-import { getPresetById } from './presets';
+import {
+  analyzeHinglishBrief,
+  isPureWhatsAppMetadataLine,
+  mergeVagueHits,
+  stripWhatsAppLinePrefix,
+} from './hinglish';
+import { resolveActivePillars } from './presets';
 import { normalizeInput, scanVagueTerms, tokenizeClauses } from './tokenizer';
 import {
   AdversarialAuditAction,
   BriefAnalysisResult,
   PresetId,
+  PresetPillarRule,
   RequirementCategory,
 } from './types';
 
 const DELIVERABLE_CUES =
-  /\b(website|site|web app|app|store|shop|portal|dashboard|landing page|menu page|contact form|trial form|checkout|cart|blog|admin panel|pdf|pdfs|login|log in|attendance|catalog|categories|mobile|responsive|online order|orders|payment|cod|instagram|whatsapp|email|booking|calendar|timings|schedule|profiles?|pricing|gallery|testimonials?)\b/i;
+  /\b(website|site|web app|app|store|shop|portal|dashboard|landing page|menu page|contact form|trial form|checkout|cart|blog|admin panel|pdf|pdfs|login|log in|attendance|catalog|categories|mobile|responsive|online order|orders|payment|razorpay|stripe|upi|cod|instagram|whatsapp|email|booking|slot|slots|appointment|appointments|confirmation|confirmations|receipt|calendar|timings|schedule|profiles?|pricing|gallery|testimonials?|marathi|hindi|english|bilingual|toggle|language)\b/i;
 
 const CONSTRAINT_CUES =
-  /\b(mobile|phone|phones|responsive|fast|accessible|wcag|browser|ios|android|offline|budget|under \$|under ₹|pune|india)\b/i;
+  /\b(mobile|phone|phones|responsive|fast|accessible|wcag|browser|ios|android|offline|budget|under \$|under ₹|₹\s*\d|rs\.?\s*\d|inr\s*\d|\d+\s*k\s*[-–]\s*\d+\s*k|pune|india|marathi|bilingual)\b/i;
 
 const TIMELINE_CUES =
   /\b(\d{1,2}[/-]\d{1,2}|\d+\s*(?:days|weeks|months)|january|february|march|april|may|june|july|august|september|october|november|december|deadline|launch on|by next|go live|before the next)\b/i;
@@ -25,7 +32,9 @@ const TIMELINE_CUES =
 function inferCategory(text: string): RequirementCategory {
   if (
     CONSTRAINT_CUES.test(text) &&
-    !/\b(page|form|panel|store|app|website)\b/i.test(text)
+    !/\b(page|form|panel|store|app|website|booking|slot|confirmation|toggle)\b/i.test(
+      text
+    )
   ) {
     return 'Constraint';
   }
@@ -33,7 +42,7 @@ function inferCategory(text: string): RequirementCategory {
     return 'Timeline';
   }
   if (
-    /\b(form|login|log in|track|browse|pick sizes|buy|checkout|reminders|sync|filter|search)\b/i.test(
+    /\b(form|login|log in|track|browse|pick sizes|buy|checkout|reminders|sync|filter|search|booking|slot|slots|appointment|razorpay|upi|confirmation|toggle|pdf)\b/i.test(
       text
     )
   ) {
@@ -42,10 +51,12 @@ function inferCategory(text: string): RequirementCategory {
   return 'Deliverable';
 }
 
-function inferPillarKey(text: string, presetId: PresetId): string | undefined {
+function inferPillarKey(
+  text: string,
+  activePillars: PresetPillarRule[]
+): string | undefined {
   const lower = text.toLowerCase();
-  const preset = getPresetById(presetId);
-  for (const pillar of preset.pillars) {
+  for (const pillar of activePillars) {
     for (const kw of pillar.detectionKeywords) {
       if (lower.includes(kw.toLowerCase())) {
         return pillar.key;
@@ -64,7 +75,7 @@ function buildTentativeScopeQuestion(clauseText: string): string {
     .trim()
     .replace(/[.!?]+$/, '')
     .replace(
-      /^(?:and\s+|also\s+|plus\s+)?(?:ideally|maybe|possibly|perhaps|probably|might|optionally|optional|would\s+be\s+great\s+if)\s+/i,
+      /^(?:and\s+|also\s+|plus\s+)?(?:ideally|maybe|possibly|perhaps|probably|might|optionally|optional|would\s+be\s+great\s+if|shayad|agar\s+possible\s+ho)\s+/i,
       ''
     )
     .replace(
@@ -72,7 +83,7 @@ function buildTentativeScopeQuestion(clauseText: string): string {
       ''
     )
     .replace(
-      /\s+(?:asap|if\s+possible|if\s+time\s+permits|if\s+time\s+allows|if\s+not\s+too\s+hard|if\s+budget\s+allows|if\s+it\s+works\s+well|if\s+users\s+like\s+it|if\s+we\s+expand|depending\s+on\s+cost|later\s+on|later)\b.*$/i,
+      /\s+(?:asap|if\s+possible|if\s+time\s+permits|if\s+time\s+allows|if\s+not\s+too\s+hard|if\s+budget\s+allows|if\s+it\s+works\s+well|if\s+users\s+like\s+it|if\s+we\s+expand|depending\s+on\s+cost|later\s+on|later|baad\s+m(?:ein|e))\b.*$/i,
       ''
     )
     .replace(/\s+/g, ' ')
@@ -94,7 +105,7 @@ function buildTentativeScopeQuestion(clauseText: string): string {
 /**
  * Deterministic Offline Fallback & Local Mock Analyzer.
  * Runs in < 5ms with zero LLM calls, sharing the exact same Guardrail,
- * 5-Pillar Auditor, and Clarity Score engine as live Gemini mode.
+ * Active Pillar Auditor, Hinglish Pre-Scanner, and Clarity Score engine as live Gemini mode.
  */
 export function runOfflineFallback(
   rawInput: string,
@@ -103,16 +114,24 @@ export function runOfflineFallback(
     mode?: 'offline_fallback' | 'mock';
     warning?: string;
     startedAt?: number;
+    customPillars?: PresetPillarRule[];
   }
 ): BriefAnalysisResult {
   const startedAt = options?.startedAt ?? Date.now();
   const normalized = normalizeInput(rawInput);
   const clauses = tokenizeClauses(normalized);
-  const vagueHits = scanVagueTerms(clauses);
-  const preset = getPresetById(presetId);
+  const hinglishSignals = analyzeHinglishBrief(clauses);
+  const vagueHits = mergeVagueHits(
+    scanVagueTerms(clauses),
+    hinglishSignals.extraVagueHits
+  );
+  const activePillars = resolveActivePillars(presetId, options?.customPillars);
 
   const conditionalClauseIds = new Set(
     vagueHits.filter((h) => h.category === 'conditional').map((h) => h.clauseId)
+  );
+  const pendingClauseIds = new Set(
+    hinglishSignals.pendingCues.map((c) => c.clauseId)
   );
 
   const rawRequirements: RawRequirementInput[] = [];
@@ -121,9 +140,17 @@ export function runOfflineFallback(
   const auditLog: AdversarialAuditAction[] = [];
 
   for (const clause of clauses) {
+    if (isPureWhatsAppMetadataLine(clause.text)) {
+      continue;
+    }
+
+    const { cleaned } = stripWhatsAppLinePrefix(clause.text);
+    const statementText = cleaned.trim() || clause.text;
     const isConditional = conditionalClauseIds.has(clause.id);
+    const isPendingAssetOrDepClause = pendingClauseIds.has(clause.id);
     const hasDeliverableOrScopeCue =
-      DELIVERABLE_CUES.test(clause.text) || CONSTRAINT_CUES.test(clause.text);
+      DELIVERABLE_CUES.test(statementText) ||
+      CONSTRAINT_CUES.test(statementText);
 
     if (isConditional) {
       const condTerms = vagueHits
@@ -131,9 +158,9 @@ export function runOfflineFallback(
         .map((h) => `"${h.term}"`);
 
       rawRequirements.push({
-        category: inferCategory(clause.text),
+        category: inferCategory(statementText),
         status: 'Needs_User_Call',
-        statement: clause.text,
+        statement: statementText,
         clause_ids: [clause.id],
         risk_note: `Tentative wording (${condTerms.join(', ')}) — decide whether to include this now or ask the client first.`,
         assumption_audit_passed: true,
@@ -142,37 +169,64 @@ export function runOfflineFallback(
       rawQuestions.push({
         priority: 'P1',
         categoryLabel: 'Scope & Deadline',
-        question: buildTentativeScopeQuestion(clause.text),
+        question: buildTentativeScopeQuestion(statementText),
         sourceRef: `[C${clause.id}]`,
       });
       continue;
     }
 
+    // Pending asset/KYC/domain/TBD clauses belong in Missing Decisions / Dependencies, not Confirmed Deliverables
+    if (
+      isPendingAssetOrDepClause &&
+      !/\b(?:website|booking|slot|appointment|confirmation|toggle)\b/i.test(
+        statementText
+      )
+    ) {
+      continue;
+    }
+
     if (hasDeliverableOrScopeCue) {
-      const pillarKey = inferPillarKey(clause.text, presetId);
-      const category = inferCategory(clause.text);
+      const pillarKey = inferPillarKey(statementText, activePillars);
+      const category = inferCategory(statementText);
 
       rawRequirements.push({
         category,
         pillarKey,
         status: 'Confirmed',
-        statement: clause.text,
+        statement: statementText,
         clause_ids: [clause.id],
         assumption_audit_passed: true,
       });
 
       rawDeliverables.push({
-        title: clause.text,
+        title: statementText,
         status: 'Confirmed',
         clause_ids: [clause.id],
       });
 
       auditLog.push({
-        originalStatement: clause.text,
+        originalStatement: statementText,
         action: 'kept',
         reason:
           'Directly grounded in unmodified source clause (deterministic offline check).',
         clause_ids: [clause.id],
+      });
+    }
+  }
+
+  // Ensure parsed INR project budgets are explicitly captured even if phrased minimally (e.g. "Budget 15k-18k")
+  for (const budget of hinglishSignals.budgets) {
+    if (budget.kind !== 'project_budget' || !budget.clauseId) continue;
+    const alreadyCovered = rawRequirements.some(
+      (r) => r.clause_ids.includes(budget.clauseId!) && r.status === 'Confirmed'
+    );
+    if (!alreadyCovered) {
+      rawRequirements.push({
+        category: 'Constraint',
+        status: 'Confirmed',
+        statement: `Stated project budget: ${budget.formatted}`,
+        clause_ids: [budget.clauseId],
+        assumption_audit_passed: true,
       });
     }
   }
@@ -214,7 +268,9 @@ export function runOfflineFallback(
 
   // Pass through the exact same deterministic guardrail used by Live AI mode
   const guarded = applyGuardrails({
-    presetId: preset.id,
+    presetId,
+    customPillars: activePillars,
+    hinglishSignals,
     clauses,
     vagueHits,
     rawRequirements,
@@ -227,7 +283,9 @@ export function runOfflineFallback(
 
   return {
     rawInput: normalized,
-    presetId: preset.id,
+    presetId,
+    activePillars,
+    hinglishSignals,
     clauses,
     vagueHits,
     requirements: guarded.requirements,

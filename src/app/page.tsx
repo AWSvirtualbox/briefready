@@ -8,6 +8,7 @@ import ClientQuestions from '@/components/ClientQuestions';
 import Header, { type CopyExportFormat } from '@/components/Header';
 import HitleTriageBar from '@/components/HitleTriageBar';
 import InputComposer from '@/components/InputComposer';
+import PresetEditorModal from '@/components/PresetEditorModal';
 import ProjectTypeMenu from '@/components/ProjectTypeMenu';
 import SourcePane, { type HighlightTone } from '@/components/SourcePane';
 import {
@@ -21,11 +22,22 @@ import {
 import { calculateClarityScore } from '@/lib/guardrail';
 import { inferPresetFromText } from '@/lib/inferPreset';
 import { PRESET_LIST } from '@/lib/presets';
+import {
+  createEmptyPresetStore,
+  getActivePillarsForPreset,
+  getEditablePillarsForPreset,
+  isPresetCustomized,
+  loadPresetStoreWithStatus,
+  resetPresetPillars,
+  savePresetPillars,
+  type StoredPresetRubrics,
+} from '@/lib/presetStore';
 import type {
   BriefAnalysisResult,
   ClientQuestion,
   ExtractedRequirement,
   PresetId,
+  PresetPillarRule,
   QuestionPriority,
 } from '@/lib/types';
 
@@ -134,6 +146,12 @@ export default function HomePage() {
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [hasHydratedStorage, setHasHydratedStorage] = useState(false);
 
+  // Custom scoping pillar rubrics (persisted in localStorage under briefready:presets:v1)
+  const [presetStore, setPresetStore] = useState<StoredPresetRubrics>(() =>
+    createEmptyPresetStore()
+  );
+  const [isPresetEditorOpen, setIsPresetEditorOpen] = useState(false);
+
   // 2-Tab workspace navigation
   const [activeTab, setActiveTab] = useState<WorkspaceTab>('scope');
   const [mobileTab, setMobileTab] = useState<'source' | 'review'>('review');
@@ -146,6 +164,7 @@ export default function HomePage() {
   // Refs to prevent stale closures & hydration race conditions
   const rawInputRef = useRef('');
   const presetIdRef = useRef<PresetId>(DEFAULT_PRESET_ID);
+  const presetStoreRef = useRef<StoredPresetRubrics>(presetStore);
   const hasUserEditedRef = useRef(false);
   const analysisRequestIdRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
@@ -184,10 +203,14 @@ export default function HomePage() {
     };
   }, []);
 
-  // Hydrate from localStorage on mount (backwards-compatible with older sessions containing deliverables)
+  // Hydrate workspace + custom preset rubrics from localStorage on mount
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
+        const { store: loadedPresets } = loadPresetStoreWithStatus();
+        presetStoreRef.current = loadedPresets;
+        setPresetStore(loadedPresets);
+
         if (hasUserEditedRef.current) return;
         const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
         if (stored) {
@@ -328,14 +351,14 @@ export default function HomePage() {
         setActiveTab('scope');
       } else if (e.key === '2') {
         setActiveTab('reply');
-      } else if (e.key === 'Escape' && !isAuditModalOpen) {
+      } else if (e.key === 'Escape' && !isAuditModalOpen && !isPresetEditorOpen) {
         setActiveClauseIds([]);
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [result, isAnalyzing, isAuditModalOpen]);
+  }, [result, isAnalyzing, isAuditModalOpen, isPresetEditorOpen]);
 
   const activeClientQuestions = useMemo(() => {
     if (!result) return [];
@@ -348,6 +371,22 @@ export default function HomePage() {
         !excludedSet.has(q.id)
     );
   }, [result, includeSetupContent, includeDesignRefs, excludedQuestionIds]);
+
+  const activePillarCounts = useMemo(() => {
+    const counts: Partial<Record<PresetId, number>> = {};
+    for (const preset of PRESET_LIST) {
+      counts[preset.id] = getActivePillarsForPreset(preset.id, presetStore).length;
+    }
+    return counts;
+  }, [presetStore]);
+
+  const customizedPresetIds = useMemo(
+    () =>
+      PRESET_LIST.filter((p) => isPresetCustomized(p.id, presetStore)).map(
+        (p) => p.id
+      ),
+    [presetStore]
+  );
 
   const handleRawInputChange = (nextRawInput: string) => {
     hasUserEditedRef.current = true;
@@ -377,7 +416,8 @@ export default function HomePage() {
   const runAnalysis = async (
     overrideRawInput?: string,
     overridePresetId?: PresetId,
-    manualOverride = false
+    manualOverride = false,
+    overridePresetStore?: StoredPresetRubrics
   ) => {
     const sourceText = (overrideRawInput ?? rawInputRef.current).trim();
     if (!sourceText) {
@@ -391,6 +431,11 @@ export default function HomePage() {
       overridePresetId && isValidPresetId(overridePresetId)
         ? overridePresetId
         : inferPresetFromText(sourceText);
+
+    const activeStore = overridePresetStore ?? presetStoreRef.current;
+    const customPillars = isPresetCustomized(requestedPresetId, activeStore)
+      ? getActivePillarsForPreset(requestedPresetId, activeStore)
+      : undefined;
 
     hasUserEditedRef.current = true;
     rawInputRef.current = sourceText;
@@ -412,6 +457,7 @@ export default function HomePage() {
         body: JSON.stringify({
           rawInput: sourceText,
           presetId: requestedPresetId,
+          ...(customPillars ? { customPillars } : {}),
         }),
       });
 
@@ -464,6 +510,33 @@ export default function HomePage() {
     }
   };
 
+  const handleSaveCustomPillars = (
+    targetPresetId: PresetId,
+    nextPillars: PresetPillarRule[]
+  ) => {
+    const nextStore = savePresetPillars(targetPresetId, nextPillars);
+    presetStoreRef.current = nextStore;
+    setPresetStore(nextStore);
+    setIsPresetEditorOpen(false);
+    showToast({ message: 'Saved custom checks' });
+
+    if (result) {
+      void runAnalysis(result.rawInput, targetPresetId, isManualPreset, nextStore);
+    }
+  };
+
+  const handleResetPresetDefaults = (targetPresetId: PresetId) => {
+    const nextStore = resetPresetPillars(targetPresetId);
+    presetStoreRef.current = nextStore;
+    setPresetStore(nextStore);
+    setIsPresetEditorOpen(false);
+    showToast({ message: 'Reset checks to defaults' });
+
+    if (result) {
+      void runAnalysis(result.rawInput, targetPresetId, isManualPreset, nextStore);
+    }
+  };
+
   const handleStartNewBrief = () => {
     const previousSnapshot = {
       rawInput: rawInputRef.current,
@@ -500,6 +573,7 @@ export default function HomePage() {
     setIncludeDesignRefs(false);
     setExcludedQuestionIds([]);
     setIsAuditModalOpen(false);
+    setIsPresetEditorOpen(false);
     setActiveTab('scope');
     setMobileTab('review');
 
@@ -598,7 +672,8 @@ export default function HomePage() {
       const restoredClarity = calculateClarityScore(
         restoredReqs,
         curr.missingDecisions,
-        curr.presetId
+        curr.presetId,
+        curr.activePillars
       );
 
       return {
@@ -666,7 +741,8 @@ export default function HomePage() {
     const nextClarity = calculateClarityScore(
       nextRequirements,
       result.missingDecisions,
-      result.presetId
+      result.presetId,
+      result.activePillars
     );
 
     const record: TriageUndoRecord = {
@@ -720,7 +796,8 @@ export default function HomePage() {
     const nextClarity = calculateClarityScore(
       result.requirements,
       nextMissingDecisions,
-      result.presetId
+      result.presetId,
+      result.activePillars
     );
 
     setResult({
@@ -837,6 +914,12 @@ export default function HomePage() {
     Boolean(result) &&
     !isManualPreset &&
     result?.presetId === suggestedPresetId;
+
+  const activeEditorPresetId: PresetId = result?.presetId ?? presetId;
+  const activeEditorPillars = useMemo(
+    () => getEditablePillarsForPreset(activeEditorPresetId, presetStore),
+    [activeEditorPresetId, presetStore]
+  );
 
   const readiness = result
     ? getReadinessCopy(
@@ -970,15 +1053,18 @@ export default function HomePage() {
                         </span>
                       </div>
 
-                      {/* Quiet Explanatory Project Type Popover */}
+                      {/* Quiet Explanatory Project Type Popover + Customize Trigger */}
                       <ProjectTypeMenu
                         activePresetId={result.presetId}
                         suggestedPresetId={suggestedPresetId}
                         isAutoSelected={isAutoSelectedPreset}
+                        activePillarCounts={activePillarCounts}
+                        customizedPresetIds={customizedPresetIds}
                         disabled={isAnalyzing}
                         onSelectPreset={(nextPreset) =>
                           runAnalysis(result.rawInput, nextPreset, true)
                         }
+                        onCustomizePreset={() => setIsPresetEditorOpen(true)}
                       />
                     </div>
 
@@ -1137,6 +1223,17 @@ export default function HomePage() {
         isOpen={isAuditModalOpen}
         result={result}
         onClose={() => setIsAuditModalOpen(false)}
+      />
+
+      {/* Custom Scoping Pillars Modal */}
+      <PresetEditorModal
+        isOpen={isPresetEditorOpen}
+        presetId={activeEditorPresetId}
+        initialPillars={activeEditorPillars}
+        isCustomized={isPresetCustomized(activeEditorPresetId, presetStore)}
+        onSave={handleSaveCustomPillars}
+        onResetDefaults={handleResetPresetDefaults}
+        onClose={() => setIsPresetEditorOpen(false)}
       />
 
       {/* Zero-Layout-Shift Floating Bottom Toast */}

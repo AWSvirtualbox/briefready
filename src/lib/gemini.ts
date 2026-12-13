@@ -5,13 +5,20 @@ import {
   type RawQuestionInput,
   type RawRequirementInput,
 } from './guardrail';
-import { getPresetById } from './presets';
+import {
+  analyzeHinglishBrief,
+  formatHinglishSignalsForPrompt,
+  mergeVagueHits,
+} from './hinglish';
+import { getPresetById, resolveActivePillars } from './presets';
 import { formatIndexedClausesForPrompt } from './tokenizer';
 import {
   type AdversarialAuditAction,
   type BriefAnalysisResult,
+  type HinglishSignals,
   type IndexedClause,
   type PresetId,
+  type PresetPillarRule,
   type QuestionPriority,
   type RequirementCategory,
   type RequirementStatus,
@@ -314,6 +321,8 @@ async function generateStructured<T>(params: {
 export interface DualPassParams {
   normalizedInput: string;
   presetId: PresetId;
+  customPillars?: PresetPillarRule[];
+  hinglishSignals?: HinglishSignals;
   clauses: IndexedClause[];
   vagueHits: VagueTermHit[];
   startedAt: number;
@@ -323,7 +332,7 @@ export interface DualPassParams {
 /**
  * Executes BriefReady's Three-Layer Verification Pipeline:
  * Layer 1: Indexed Clauses + Constrained Schema Extraction (Pass 1)
- * Layer 2: Skeptical Adversarial Assumption Auditor (Pass 2) + Deterministic 5-Pillar Guardrail
+ * Layer 2: Skeptical Adversarial Assumption Auditor (Pass 2) + Deterministic Pillar Guardrail
  * Layer 3: Confidence-Gated HITL Triage classification
  */
 export async function runDualPassGeminiAnalysis(
@@ -349,19 +358,31 @@ export async function runDualPassGeminiAnalysis(
   const ai = new GoogleGenAI({ apiKey });
 
   const preset = getPresetById(params.presetId);
-  const validPillarKeys = preset.pillars.map((p) => p.key);
+  const activePillars = resolveActivePillars(
+    params.presetId,
+    params.customPillars
+  );
+  const hinglishSignals =
+    params.hinglishSignals ?? analyzeHinglishBrief(params.clauses);
+  const mergedVagueHits = mergeVagueHits(
+    params.vagueHits,
+    hinglishSignals.extraVagueHits
+  );
+  const validPillarKeys = activePillars.map((p) => p.key);
   const indexedText = formatIndexedClausesForPrompt(params.clauses);
 
-  const pillarGuide = preset.pillars
+  const pillarGuide = activePillars
     .map((p) => `- ${p.key}: ${p.label} — ${p.description}`)
     .join('\n');
 
   const preScanGuide =
-    params.vagueHits.length > 0
-      ? params.vagueHits
+    mergedVagueHits.length > 0
+      ? mergedVagueHits
           .map((h) => `- "${h.term}" in [C${h.clauseId}] (${h.category})`)
           .join('\n')
       : 'None detected by regex pre-scanner.';
+
+  const hinglishPromptNotes = formatHinglishSignalsForPrompt(hinglishSignals);
 
   const pass1SystemInstruction = `You are BriefReady Pass 1, an evidence-anchored project scoping analyst.
 Your #1 non-negotiable invariant: ZERO SILENT ASSUMPTIONS.
@@ -371,13 +392,14 @@ STRICT RULES:
 1. Every requirement MUST reference integer clause_ids strictly within [1..${params.clauses.length}]. Never fabricate IDs.
 2. Status rules:
    - "Confirmed": ONLY explicit facts, deliverables, features, or constraints directly stated in the cited clauses. Use strictly grounded wording—never embellish with unstated qualifiers or platforms.
-   - "Unclear": Subjective buzzwords actually written by the client ("modern", "clean", "simple", "aesthetic", "intuitive"), vague urgency ("ASAP", "quickly", "very soon"), or ambiguous scope ("etc", "easily"). Always include a concise risk_note.
-   - "Needs_User_Call": Tentative phrasing ("maybe", "if possible", "ideally", "if time permits", "probably", "if not too hard"). Never put tentative items in Confirmed.
+   - "Unclear": Subjective buzzwords actually written by the client ("modern", "clean", "simple", "aesthetic", "intuitive"), vague urgency ("ASAP", "quickly", "very soon", "jaldi"), or ambiguous scope ("etc", "easily"). Always include a concise risk_note.
+   - "Needs_User_Call": Tentative phrasing ("maybe", "if possible", "ideally", "if time permits", "probably", "if not too hard", "shayad"). Never put tentative items in Confirmed.
 3. Pillar tagging (pillarKey):
    - Set pillarKey to a specific preset key ONLY when a Confirmed requirement concretely resolves that ENTIRE pillar.
    - Example: Mentioning "menu page and contact form" does NOT resolve "pages_scope" (total sitemap/page count is still unstated). Use "none".
-   - Example: Saying "ASAP" or "quickly" NEVER resolves "deadline". Use "none".
+   - Example: Saying "ASAP", "quickly", or "jaldi" NEVER resolves "deadline". Use "none".
    - Example: Mentioning "contact form" without stating where inquiries go does NOT resolve "core_features". Use "none".
+   - Example: Saying assets or KYC are pending ("kal tak bhej dunga", "pending hai", "abhi ready nahi") NEVER resolves "content_owner" or "payment_gateway". Use "none".
 4. Deliverables:
    - List ONE item per distinct page or feature explicitly stated in the cited clauses, anchored to valid integer clause_ids.
    - Tentative items ("maybe", "if possible", "if time permits") must have status "To be confirmed".
@@ -394,7 +416,11 @@ PRESET PILLARS TO CHECK:
 ${pillarGuide}
 
 PRE-SCANNED VAGUE / TENTATIVE CUES:
-${preScanGuide}
+${preScanGuide}${
+    hinglishPromptNotes
+      ? `\n\nHINGLISH / CHAT / INR PRE-SCAN SIGNALS:\n${hinglishPromptNotes}`
+      : ''
+  }
 
 INDEXED CLIENT REQUEST:
 ${indexedText}
@@ -489,8 +515,8 @@ Audit Verdicts:
 1. "kept": The statement is 100% directly supported by its cited [C#] clauses with zero unstated additions and zero client-side vagueness or tentative wording.
 2. "trimmed": PASS 1 EXTRACTOR OVERREACH (salvageable core). The core requirement IS in the cited [C#] clauses, but Pass 1 added unstated wording, form factors (e.g., "desktop and mobile web"), platforms, or tech assumptions. You MUST supply a concise "revised_statement" containing ONLY what is explicitly grounded in the cited [C#] clauses, and explain the removed Pass 1 overreach in "reason".
 3. "stripped": PASS 1 EXTRACTOR HALLUCINATION (no grounded core). The claim invents tech stacks, payment processors (Stripe/Razorpay), page counts, hosting, or features NOT actually stated in the cited [C#] clauses.
-4. "demoted_to_unclear": CLIENT AMBIGUITY ONLY. Use ONLY when the client themselves wrote subjective adjectives ("modern", "clean", "sleek", "fast"), vague urgency ("ASAP", "soon"), or open-ended scope ("etc.") in the cited [C#] clauses. The "risk_note" must explain the client's ambiguity—never Pass 1's wording.
-5. "demoted_to_triage": CLIENT TENTATIVE PHRASING ONLY. Use ONLY when the cited [C#] clause itself uses tentative language ("maybe", "if possible", "probably", "ideally", "if time permits") and needs human triage.
+4. "demoted_to_unclear": CLIENT AMBIGUITY ONLY. Use ONLY when the client themselves wrote subjective adjectives ("modern", "clean", "sleek", "fast"), vague urgency ("ASAP", "soon", "jaldi"), or open-ended scope ("etc.") in the cited [C#] clauses. The "risk_note" must explain the client's ambiguity—never Pass 1's wording.
+5. "demoted_to_triage": CLIENT TENTATIVE PHRASING ONLY. Use ONLY when the cited [C#] clause itself uses tentative language ("maybe", "if possible", "probably", "ideally", "if time permits", "shayad") and needs human triage.
 
 Return one decision for EVERY candidate index.`;
 
@@ -556,7 +582,8 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
         const revised = decision.revised_statement?.trim() || undefined;
         const hasDifferentRevision =
           Boolean(revised) &&
-          normalizeComparable(revised!) !== normalizeComparable(originalStatement);
+          normalizeComparable(revised!) !==
+            normalizeComparable(originalStatement);
 
         let effectiveVerdict: AdversarialAuditAction['action'] =
           decision.verdict;
@@ -669,15 +696,17 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
       }
       warning =
         warning ??
-        'Pass 2 adversarial critic timed out; Deterministic Guardrail and 5-Pillar checks still ran in full.';
+        'Pass 2 adversarial critic timed out; Deterministic Guardrail and Pillar checks still ran in full.';
     }
   }
 
   // --- DETERMINISTIC GUARDRAIL POST-PROCESSOR ---
   const guarded = applyGuardrails({
     presetId: preset.id,
+    customPillars: activePillars,
+    hinglishSignals,
     clauses: params.clauses,
-    vagueHits: params.vagueHits,
+    vagueHits: mergedVagueHits,
     rawRequirements,
     rawDeliverables,
     rawQuestions,
@@ -691,8 +720,10 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
   return {
     rawInput: params.normalizedInput,
     presetId: preset.id,
+    activePillars,
+    hinglishSignals,
     clauses: params.clauses,
-    vagueHits: params.vagueHits,
+    vagueHits: mergedVagueHits,
     requirements: guarded.requirements,
     missingDecisions: guarded.missingDecisions,
     deliverables: guarded.deliverables,

@@ -1,8 +1,14 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { runOfflineFallback } from '@/lib/fallback';
 import { runDualPassGeminiAnalysis } from '@/lib/gemini';
-import { PROJECT_PRESETS } from '@/lib/presets';
-import { MAX_INPUT_CHARS, normalizeInput, scanVagueTerms, tokenizeClauses } from '@/lib/tokenizer';
+import { analyzeHinglishBrief, mergeVagueHits } from '@/lib/hinglish';
+import { PROJECT_PRESETS, sanitizeCustomPillars } from '@/lib/presets';
+import {
+  MAX_INPUT_CHARS,
+  normalizeInput,
+  scanVagueTerms,
+  tokenizeClauses,
+} from '@/lib/tokenizer';
 import { type PresetId } from '@/lib/types';
 
 export const maxDuration = 60;
@@ -27,7 +33,9 @@ const ipHits = new Map<string, number[]>();
 
 function isRateLimited(ip: string): boolean {
   const now = Date.now();
-  const timestamps = (ipHits.get(ip) ?? []).filter((t) => now - t < RATE_WINDOW_MS);
+  const timestamps = (ipHits.get(ip) ?? []).filter(
+    (t) => now - t < RATE_WINDOW_MS
+  );
   if (timestamps.length >= RATE_LIMIT_MAX) {
     ipHits.set(ip, timestamps);
     return true;
@@ -58,12 +66,21 @@ function buildModelCandidates(): string[] {
   return Array.from(new Set(rawList));
 }
 
-function classifyGeminiError(err: unknown): { retryable: boolean; cleanReason: string } {
-  const record = err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
+function classifyGeminiError(err: unknown): {
+  retryable: boolean;
+  cleanReason: string;
+} {
+  const record =
+    err && typeof err === 'object' ? (err as Record<string, unknown>) : {};
   const status = Number(record.status ?? record.code ?? 0);
-  const rawMessage = err instanceof Error ? err.message : String(err ?? 'Unknown error');
+  const rawMessage =
+    err instanceof Error ? err.message : String(err ?? 'Unknown error');
 
-  if (status === 429 || rawMessage.includes('429') || /quota|rate.?limit/i.test(rawMessage)) {
+  if (
+    status === 429 ||
+    rawMessage.includes('429') ||
+    /quota|rate.?limit/i.test(rawMessage)
+  ) {
     return { retryable: true, cleanReason: '429 rate limit' };
   }
   if (
@@ -75,7 +92,11 @@ function classifyGeminiError(err: unknown): { retryable: boolean; cleanReason: s
   ) {
     return { retryable: true, cleanReason: '503 high demand' };
   }
-  if (status === 401 || status === 403 || /api key|permission/i.test(rawMessage)) {
+  if (
+    status === 401 ||
+    status === 403 ||
+    /api key|permission/i.test(rawMessage)
+  ) {
     return { retryable: false, cleanReason: 'API key authentication error' };
   }
   return { retryable: false, cleanReason: 'upstream model error' };
@@ -97,7 +118,10 @@ export async function POST(request: NextRequest) {
 
   if (isRateLimited(clientIp)) {
     return NextResponse.json(
-      { error: 'Too many requests. Please wait a minute before analyzing again.' },
+      {
+        error:
+          'Too many requests. Please wait a minute before analyzing again.',
+      },
       { status: 429 }
     );
   }
@@ -106,7 +130,10 @@ export async function POST(request: NextRequest) {
   try {
     body = await request.json();
   } catch {
-    return NextResponse.json({ error: 'Invalid JSON request body.' }, { status: 400 });
+    return NextResponse.json(
+      { error: 'Invalid JSON request body.' },
+      { status: 400 }
+    );
   }
 
   const rawInputValue =
@@ -124,7 +151,10 @@ export async function POST(request: NextRequest) {
   const normalizedInput = normalizeInput(rawInputValue);
   if (normalizedInput.length < 5) {
     return NextResponse.json(
-      { error: 'Request is too short. Paste at least a short sentence (5+ characters).' },
+      {
+        error:
+          'Request is too short. Paste at least a short sentence (5+ characters).',
+      },
       { status: 400 }
     );
   }
@@ -144,11 +174,18 @@ export async function POST(request: NextRequest) {
       : undefined
   );
 
+  const customPillars = sanitizeCustomPillars(
+    body && typeof body === 'object' && 'customPillars' in body
+      ? (body as { customPillars: unknown }).customPillars
+      : undefined
+  );
+
   // Zero-credit local UI development switch
   if (process.env.MOCK_AI === 'true') {
     const mockResult = runOfflineFallback(normalizedInput, presetId, {
       mode: 'mock',
       startedAt,
+      customPillars,
     });
     return NextResponse.json(mockResult, { status: 200 });
   }
@@ -162,15 +199,21 @@ export async function POST(request: NextRequest) {
   if (!hasRealKey) {
     const fallbackResult = runOfflineFallback(normalizedInput, presetId, {
       mode: 'offline_fallback',
-      warning: 'GEMINI_API_KEY is not configured; ran deterministic offline guardrail.',
+      warning:
+        'GEMINI_API_KEY is not configured; ran deterministic offline guardrail.',
       startedAt,
+      customPillars,
     });
     return NextResponse.json(fallbackResult, { status: 200 });
   }
 
   // Layer 1 Deterministic Pre-Processing
   const clauses = tokenizeClauses(normalizedInput);
-  const vagueHits = scanVagueTerms(clauses);
+  const hinglishSignals = analyzeHinglishBrief(clauses);
+  const vagueHits = mergeVagueHits(
+    scanVagueTerms(clauses),
+    hinglishSignals.extraVagueHits
+  );
 
   // Explicit, race-condition-free model cascade across live Gemini endpoints
   const candidates = buildModelCandidates();
@@ -190,6 +233,8 @@ export async function POST(request: NextRequest) {
         liveResult = await runDualPassGeminiAnalysis({
           normalizedInput,
           presetId,
+          customPillars,
+          hinglishSignals,
           clauses,
           vagueHits,
           startedAt,
@@ -217,13 +262,19 @@ export async function POST(request: NextRequest) {
     return NextResponse.json(liveResult, { status: 200 });
   } catch (err) {
     const { cleanReason } = classifyGeminiError(err);
-    const finalReason = lastReason !== 'upstream model error' ? lastReason : cleanReason;
-    console.error('[BriefReady /api/analyze] Falling back to offline guardrail:', finalReason);
+    const finalReason =
+      lastReason !== 'upstream model error' ? lastReason : cleanReason;
+    console.error(
+      '[BriefReady /api/analyze] Falling back to offline guardrail:',
+      finalReason
+    );
 
     const fallbackResult = runOfflineFallback(normalizedInput, presetId, {
       mode: 'offline_fallback',
       warning: `Live AI temporarily unavailable (${finalReason}). Completed via deterministic offline guardrail.`,
       startedAt,
+      customPillars,
+      
     });
     return NextResponse.json(fallbackResult, { status: 200 });
   }

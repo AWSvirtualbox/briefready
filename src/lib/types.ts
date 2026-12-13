@@ -1,4 +1,9 @@
-export type PresetId = 'general' | 'marketing_site' | 'web_app_mvp' | 'ecommerce';
+export type PresetId =
+  | 'general'
+  | 'marketing_site'
+  | 'web_app_mvp'
+  | 'ecommerce'
+  | 'service_booking';
 
 export type RequirementCategory =
   | 'Deliverable'
@@ -35,6 +40,36 @@ export interface VagueTermHit {
   endOffset: number;
   category: VagueTermCategory;
   riskHint: string;
+}
+
+export interface InrBudgetMention {
+  raw: string;
+  formatted: string;
+  minInr: number;
+  maxInr: number;
+  kind: 'project_budget' | 'fee_or_price';
+  clauseId?: number;
+}
+
+export interface HinglishPendingCue {
+  phrase: string;
+  category:
+    | 'assets_content'
+    | 'kyc_payment'
+    | 'domain_hosting'
+    | 'pricing_timeline'
+    | 'general';
+  clauseId: number;
+  clauseText: string;
+}
+
+export interface HinglishSignals {
+  hasHinglish: boolean;
+  hadWhatsAppNoise: boolean;
+  cleanedText: string;
+  budgets: InrBudgetMention[];
+  pendingCues: HinglishPendingCue[];
+  extraVagueHits: VagueTermHit[];
 }
 
 export interface ExtractedRequirement {
@@ -90,7 +125,12 @@ export interface ClientQuestion {
 
 export interface AdversarialAuditAction {
   originalStatement: string;
-  action: 'kept' | 'trimmed' | 'demoted_to_unclear' | 'demoted_to_triage' | 'stripped';
+  action:
+    | 'kept'
+    | 'trimmed'
+    | 'demoted_to_unclear'
+    | 'demoted_to_triage'
+    | 'stripped';
   reason: string;
   clause_ids: number[];
   /** Grounded replacement wording when Pass 2 trims Pass 1 extractor overreach */
@@ -121,6 +161,10 @@ export interface AnalysisMeta {
 export interface BriefAnalysisResult {
   rawInput: string;
   presetId: PresetId;
+  /** Active pillar rubric used during analysis (built-in or user-customized) */
+  activePillars?: PresetPillarRule[];
+  /** Deterministic Hinglish / WhatsApp / INR pre-scan signals */
+  hinglishSignals?: HinglishSignals;
   clauses: IndexedClause[];
   vagueHits: VagueTermHit[];
   requirements: ExtractedRequirement[];
@@ -135,6 +179,8 @@ export interface BriefAnalysisResult {
 export interface AnalyzeRequestPayload {
   rawInput: string;
   presetId: PresetId;
+  /** Optional active pillar overrides from localStorage preset store */
+  customPillars?: PresetPillarRule[];
 }
 
 export interface PresetPillarRule {
@@ -146,6 +192,12 @@ export interface PresetPillarRule {
   defaultQuestion: string;
   /** Deterministic keyword cues used by offline fallback & guardrail checks */
   detectionKeywords: string[];
+  /** Relative clarity score weight (default: 1, clamped 1–5) */
+  weight?: number;
+  /** Whether this pillar is active in user-customized presets (default: true) */
+  enabled?: boolean;
+  /** True for user-created custom pillars */
+  isCustom?: boolean;
 }
 
 export interface ProjectPreset {

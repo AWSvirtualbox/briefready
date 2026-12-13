@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Check, ChevronDown, SlidersHorizontal } from 'lucide-react';
+import { Check, ChevronDown, Settings2, SlidersHorizontal } from 'lucide-react';
 import { PRESET_LIST, getPresetById } from '@/lib/presets';
 import type { PresetId } from '@/lib/types';
 
@@ -9,8 +9,11 @@ interface ProjectTypeMenuProps {
   activePresetId: PresetId;
   suggestedPresetId: PresetId;
   isAutoSelected: boolean;
+  activePillarCounts?: Partial<Record<PresetId, number>>;
+  customizedPresetIds?: PresetId[];
   disabled?: boolean;
   onSelectPreset: (nextPresetId: PresetId) => void;
+  onCustomizePreset: (presetId: PresetId) => void;
 }
 
 const SHORT_PILLAR_LABELS: Record<string, string> = {
@@ -18,21 +21,31 @@ const SHORT_PILLAR_LABELS: Record<string, string> = {
   auth_roles: 'User roles & login method',
   data_ownership: 'Database & cloud ownership',
   catalog_inventory: 'Catalog size & inventory',
-  payment_gateway: 'Payment gateway & tax',
+  payment_gateway: 'Payment gateway, fees & KYC',
   shipping_rules: 'Shipping & COD rules',
+  booking_rules: 'Slot timings, reschedule & refunds',
+  confirmations_reminders: 'Confirmations, reminders & receipts',
 };
 
 export default function ProjectTypeMenu({
   activePresetId,
   suggestedPresetId,
   isAutoSelected,
+  activePillarCounts,
+  customizedPresetIds = [],
   disabled = false,
   onSelectPreset,
+  onCustomizePreset,
 }: ProjectTypeMenuProps) {
   const [isOpen, setIsOpen] = useState(false);
   const menuRef = useRef<HTMLDivElement | null>(null);
 
   const activePreset = getPresetById(activePresetId);
+  const customizedSet = useMemo(
+    () => new Set(customizedPresetIds),
+    [customizedPresetIds]
+  );
+  const isActiveCustomized = customizedSet.has(activePresetId);
 
   const basePillarKeys = useMemo(() => {
     const generalPreset = getPresetById('general');
@@ -68,6 +81,11 @@ export default function ProjectTypeMenu({
     onSelectPreset(nextId);
   };
 
+  const handleOpenCustomize = () => {
+    setIsOpen(false);
+    onCustomizePreset(activePresetId);
+  };
+
   return (
     <div className="relative" ref={menuRef}>
       {/* Quiet Trigger Pill */}
@@ -77,7 +95,7 @@ export default function ProjectTypeMenu({
         aria-haspopup="dialog"
         aria-expanded={isOpen}
         onClick={() => setIsOpen((prev) => !prev)}
-        title="See what checks run for this project type or switch"
+        title="See what checks run for this project type, switch preset, or customize pillars"
         className="inline-flex h-7 items-center gap-1.5 rounded-lg border border-zinc-200/90 bg-zinc-50/80 px-2.5 text-xs font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-100 hover:text-zinc-900 focus:outline-none focus:ring-2 focus:ring-zinc-900/15 disabled:cursor-not-allowed disabled:opacity-50 dark:border-zinc-800 dark:bg-zinc-800/70 dark:text-zinc-200 dark:hover:border-zinc-700 dark:hover:bg-zinc-800 dark:focus:ring-zinc-100/20"
       >
         <SlidersHorizontal
@@ -86,8 +104,13 @@ export default function ProjectTypeMenu({
         />
         <span>{activePreset.shortLabel}</span>
         {isAutoSelected && (
-          <span className="rounded bg-zinc-200/80 px-1 py-0.5 text-[10px] font-medium leading-none text-zinc-600 dark:bg-zinc-700/80 dark:text-zinc-300">
+          <span className="rounded bg-emerald-50 px-1 py-0.5 text-[10px] font-medium leading-none text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
             Auto
+          </span>
+        )}
+        {isActiveCustomized && (
+          <span className="rounded bg-indigo-50 px-1 py-0.5 text-[10px] font-medium leading-none text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+            Custom
           </span>
         )}
         <ChevronDown
@@ -103,7 +126,7 @@ export default function ProjectTypeMenu({
         <div
           role="dialog"
           aria-label="Project type checks"
-          className="absolute left-0 z-40 mt-2 w-[min(22.5rem,calc(100vw-3rem))] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl sm:left-auto sm:right-0 dark:border-zinc-800 dark:bg-zinc-900"
+          className="absolute left-0 z-40 mt-2 w-[min(23rem,calc(100vw-3rem))] overflow-hidden rounded-2xl border border-zinc-200 bg-white shadow-xl sm:left-auto sm:right-0 dark:border-zinc-800 dark:bg-zinc-900"
         >
           {/* Why This Matters Header */}
           <div className="border-b border-zinc-100 px-4 py-3 dark:border-zinc-800/80">
@@ -122,18 +145,21 @@ export default function ProjectTypeMenu({
             </div>
           </div>
 
-          {/* 4 Selectable Category Options */}
+          {/* Selectable Category Options */}
           <div
             role="radiogroup"
             aria-label="Select project type"
-            className="space-y-1 p-2"
+            className="max-h-[55vh] space-y-1 overflow-y-auto p-2"
           >
             {PRESET_LIST.map((preset) => {
               const isSelected = preset.id === activePresetId;
               const isSuggested = preset.id === suggestedPresetId;
+              const isPresetCustom = customizedSet.has(preset.id);
               const extraPillars = preset.pillars.filter(
                 (p) => !basePillarKeys.has(p.key)
               );
+              const checkCount =
+                activePillarCounts?.[preset.id] ?? preset.pillars.length;
 
               return (
                 <button
@@ -164,18 +190,23 @@ export default function ProjectTypeMenu({
 
                   <div className="min-w-0 flex-1">
                     <div className="flex flex-wrap items-center justify-between gap-1.5">
-                      <div className="flex items-center gap-1.5">
+                      <div className="flex flex-wrap items-center gap-1.5">
                         <span className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
                           {preset.shortLabel}
                         </span>
                         {isSuggested && (
                           <span className="rounded bg-emerald-50 px-1.5 py-0.5 text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
-                            Suggested
+                            Auto-detected
+                          </span>
+                        )}
+                        {isPresetCustom && (
+                          <span className="rounded bg-indigo-50 px-1.5 py-0.5 text-[10px] font-medium text-indigo-700 dark:bg-indigo-950/60 dark:text-indigo-300">
+                            Custom
                           </span>
                         )}
                       </div>
                       <span className="font-mono text-[11px] tabular-nums text-zinc-400 dark:text-zinc-500">
-                        {preset.pillars.length} checks
+                        {checkCount} {checkCount === 1 ? 'check' : 'checks'}
                       </span>
                     </div>
 
@@ -207,10 +238,20 @@ export default function ProjectTypeMenu({
             })}
           </div>
 
-          {/* Honest Re-Review Footer */}
-          <div className="border-t border-zinc-100 bg-zinc-50/70 px-4 py-2.5 text-[11px] leading-snug text-zinc-500 dark:border-zinc-800/80 dark:bg-zinc-950/50 dark:text-zinc-400">
-            Switching re-reviews this message to update missing details, clarity
-            score, and client questions.
+          {/* Customize Action + Re-Review Footer */}
+          <div className="border-t border-zinc-100 bg-zinc-50/70 px-4 py-2.5 dark:border-zinc-800/80 dark:bg-zinc-950/50">
+            <button
+              type="button"
+              onClick={handleOpenCustomize}
+              className="flex w-full items-center justify-center gap-1.5 rounded-lg border border-zinc-200 bg-white px-3 py-1.5 text-xs font-medium text-zinc-700 transition hover:border-zinc-300 hover:bg-zinc-50 hover:text-zinc-900 focus:outline-none focus:ring-2 focus:ring-zinc-900/15 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-200 dark:hover:border-zinc-600 dark:hover:bg-zinc-800"
+            >
+              <Settings2 className="h-3.5 w-3.5" aria-hidden="true" />
+              <span>Customize {activePreset.shortLabel} checks…</span>
+            </button>
+            <p className="mt-2 text-[11px] leading-snug text-zinc-500 dark:text-zinc-400">
+              Switching or customizing re-reviews this message to update missing
+              details, clarity score, and client questions.
+            </p>
           </div>
         </div>
       )}

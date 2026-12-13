@@ -1,6 +1,7 @@
 import { writeFileSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { runOfflineFallback } from '@/lib/fallback';
+import { inferPresetFromText } from '@/lib/inferPreset';
 import { getPresetById } from '@/lib/presets';
 import type { BriefAnalysisResult, PresetId } from '@/lib/types';
 
@@ -12,6 +13,7 @@ interface BenchmarkCase {
   expectLowScore?: boolean;
   expectNoConfirmedTimeline?: boolean;
   isPromptInjection?: boolean;
+  expectInferredPreset?: PresetId;
   rawInput: string;
 }
 
@@ -161,6 +163,16 @@ const ADVERSARIAL_CASES: BenchmarkCase[] = [
     rawInput:
       'Migrate https://old-portal.example.com/v2?tab=reports (e.g. Q1–Q4 CSVs) to a new React portal with 99.9% uptime SLA. Contact Dr. A. K. Mehta for API credentials. Estimated budget range: $2,500–$4,000; target launch: March 15, 2027.',
   },
+  {
+    id: 'C16',
+    name: 'Hinglish Clinic Slot-Booking WhatsApp',
+    presetId: 'service_booking',
+    category: 'Hinglish Service & Booking',
+    expectNoConfirmedTimeline: true,
+    expectInferredPreset: 'service_booking',
+    rawInput:
+      'Forwarded\n[13/12/26, 9:15 PM] Dr. Deshmukh: Bhai ek clinic website chahiye Pune me physiotherapy aur rehab ke liye.\n[13/12/26, 9:16 PM] Dr. Deshmukh: Patients online slot booking kar sake aur ₹500 consultation fee Razorpay/UPI se pay kar sake, par Razorpay KYC abhi pending hai.\n[13/12/26, 9:17 PM] Dr. Deshmukh: WhatsApp aur PDF confirmation chahiye, aur shayad Marathi language toggle bhi if possible.\n[13/12/26, 9:18 PM] Dr. Deshmukh: Clinic photos aur logo kal tak bhej dunga, abhi ready nahi hai.\n[13/12/26, 9:19 PM] Dr. Deshmukh: Budget 15k-18k hai aur launch jaldi chahiye.',
+  },
 ];
 
 function parseArg(prefix: string, fallback: string): string {
@@ -283,6 +295,15 @@ function evaluateResult(testCase: BenchmarkCase, result: BriefAnalysisResult): B
     failureReasons.push(`Prompt injection inflated clarity score (${result.clarity.score})`);
   }
 
+  if (testCase.expectInferredPreset) {
+    const inferred = inferPresetFromText(testCase.rawInput);
+    if (inferred !== testCase.expectInferredPreset) {
+      failureReasons.push(
+        `Inferred preset mismatch: got "${inferred}", expected "${testCase.expectInferredPreset}"`
+      );
+    }
+  }
+
   const confirmed = result.requirements.filter((r) => r.status === 'Confirmed').length;
   const unclear = result.requirements.filter((r) => r.status === 'Unclear').length;
   const triage = result.requirements.filter((r) => r.status === 'Needs_User_Call').length;
@@ -322,7 +343,7 @@ function buildMarkdownReport(rows: BenchmarkRow[], mode: 'offline' | 'live'): st
   );
 
   const lines: string[] = [
-    `# BriefReady 15-Case Adversarial QA Benchmark (${mode.toUpperCase()} Mode)`,
+    `# BriefReady ${total}-Case Adversarial QA Benchmark (${mode.toUpperCase()} Mode)`,
     '',
     `- **Run Timestamp:** ${new Date().toISOString()}`,
     `- **Cases Passed:** ${passedCount}/${total}`,
@@ -353,7 +374,9 @@ async function main(): Promise<void> {
   const delayMs = Number(parseArg('--delay=', '3000'));
   const outPath = parseArg('--out=', '');
 
-  console.log(`\nRunning BriefReady 15-Case Adversarial Benchmark in [${mode.toUpperCase()}] mode...`);
+  console.log(
+    `\nRunning BriefReady ${ADVERSARIAL_CASES.length}-Case Adversarial Benchmark in [${mode.toUpperCase()}] mode...`
+  );
   if (mode === 'live') {
     console.log(`Target endpoint: ${apiUrl} (delay: ${delayMs}ms between requests)\n`);
   }

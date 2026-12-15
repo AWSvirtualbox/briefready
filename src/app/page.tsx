@@ -1673,7 +1673,7 @@ export default function HomePage() {
                 <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
                   {/* Left Pane: Natural Client Message + Inline Edit */}
                   <div
-                    className={`lg:col-span-5 ${
+                    className={`lg:col-span-5 lg:sticky lg:top-20 lg:self-start ${
                       mobileTab === 'source' ? 'block' : 'hidden lg:block'
                     }`}
                   >

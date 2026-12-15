@@ -99,6 +99,7 @@ export default function SourcePane({
   onClearSelection,
   onReanalyze,
 }: SourcePaneProps) {
+  const scrollContainerRef = useRef<HTMLDivElement | null>(null);
   const clauseRefs = useRef<Record<number, HTMLSpanElement | null>>({});
   const [isEditing, setIsEditing] = useState(false);
   const [draftText, setDraftText] = useState('');
@@ -122,12 +123,28 @@ export default function SourcePane({
     [rawInput, clauses]
   );
 
-  // Smoothly scroll to the first highlighted clause
+  // Smoothly scroll to the first highlighted clause without hijacking desktop page scroll
   useEffect(() => {
     if (isEditing || activeClauseIds.length === 0) return;
     const firstId = activeClauseIds[0];
     const el = clauseRefs.current[firstId];
-    if (el) {
+    if (!el) return;
+
+    const container = scrollContainerRef.current;
+    if (container && container.scrollHeight > container.clientHeight) {
+      const containerRect = container.getBoundingClientRect();
+      const elRect = el.getBoundingClientRect();
+      const targetTop =
+        container.scrollTop +
+        (elRect.top - containerRect.top) -
+        container.clientHeight / 2 +
+        elRect.height / 2;
+
+      container.scrollTo({
+        top: Math.max(0, targetTop),
+        behavior: 'smooth',
+      });
+    } else if (typeof window !== 'undefined' && window.innerWidth < 1024) {
       el.scrollIntoView({ behavior: 'smooth', block: 'center' });
     }
   }, [activeClauseIds, highlightNonce, isEditing]);
@@ -256,10 +273,10 @@ export default function SourcePane({
   return (
     <aside
       aria-label="Client message"
-      className="flex flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white lg:sticky lg:top-20 lg:max-h-[calc(100vh-6.5rem)] dark:border-zinc-800/80 dark:bg-zinc-900"
+      className="flex flex-col overflow-hidden rounded-2xl border border-zinc-200/80 bg-white lg:max-h-[calc(100vh-6.5rem)] dark:border-zinc-800/80 dark:bg-zinc-900"
     >
       {/* Clean Pane Header */}
-      <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
+      <div className="flex shrink-0 items-center justify-between gap-2 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
         <h2 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
           Client message
         </h2>
@@ -292,7 +309,7 @@ export default function SourcePane({
 
       {/* Body: Inline Editor OR Natural Reading Document */}
       {isEditing ? (
-        <div className="flex flex-1 flex-col p-4 sm:p-5">
+        <div className="flex min-h-0 flex-1 flex-col p-4 sm:p-5">
           <label htmlFor="inline-source-editor" className="sr-only">
             Edit client message
           </label>
@@ -307,7 +324,7 @@ export default function SourcePane({
             className="min-h-[200px] w-full flex-1 resize-y rounded-xl border border-zinc-200 bg-zinc-50/50 p-3.5 text-[15px] leading-relaxed text-zinc-900 focus:border-zinc-400 focus:bg-white focus:outline-none focus:ring-4 focus:ring-zinc-900/5 dark:border-zinc-800 dark:bg-zinc-950/60 dark:text-zinc-100 dark:focus:border-zinc-600 dark:focus:bg-zinc-950"
           />
 
-          <div className="mt-3 flex items-center justify-between gap-2">
+          <div className="mt-3 flex shrink-0 items-center justify-between gap-2">
             <span
               className={`text-xs ${
                 isDraftOverLimit
@@ -344,7 +361,10 @@ export default function SourcePane({
         </div>
       ) : (
         <>
-          <div className="flex-1 overflow-y-auto px-5 py-5">
+          <div
+            ref={scrollContainerRef}
+            className="min-h-0 flex-1 overflow-y-auto overscroll-contain px-5 py-5"
+          >
             <div className="whitespace-pre-wrap text-[15px] leading-7 text-zinc-800 dark:text-zinc-200">
               {segments.map((segment) => {
                 if (segment.type === 'gap') {
@@ -384,7 +404,7 @@ export default function SourcePane({
 
           {/* Quiet Contextual Hint Bar (Non-clipping hover/tap detail for vague phrases) */}
           {(inspectedHit || vagueHits.length > 0) && (
-            <div className="border-t border-zinc-100 bg-zinc-50/70 px-5 py-2.5 text-xs dark:border-zinc-800/80 dark:bg-zinc-950/40">
+            <div className="shrink-0 border-t border-zinc-100 bg-zinc-50/70 px-5 py-2.5 text-xs dark:border-zinc-800/80 dark:bg-zinc-950/40">
               {inspectedHit ? (
                 <div className="flex items-start justify-between gap-2 text-zinc-700 dark:text-zinc-300">
                   <p className="leading-snug">

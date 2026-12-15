@@ -1,5 +1,10 @@
 import { GoogleGenAI, Type, type Schema } from '@google/genai';
 import {
+  computeTurnMerge,
+  formatReplyClausesForPrompt,
+  type AiMergeProposal,
+} from './diffEngine';
+import {
   applyGuardrails,
   type RawDeliverableInput,
   type RawQuestionInput,
@@ -11,7 +16,11 @@ import {
   mergeVagueHits,
 } from './hinglish';
 import { getPresetById, resolveActivePillars } from './presets';
-import { formatIndexedClausesForPrompt } from './tokenizer';
+import {
+  formatIndexedClausesForPrompt,
+  normalizeInput,
+  tokenizeClauses,
+} from './tokenizer';
 import {
   type AdversarialAuditAction,
   type BriefAnalysisResult,
@@ -736,6 +745,342 @@ ${JSON.stringify(candidatePayload, null, 2)}`;
       latencyMs: Math.max(1, Date.now() - params.startedAt),
       pass1Count: pass1Result.requirements?.length ?? 0,
       pass2StrippedOrDemoted: strippedOrDemotedCount,
+      warning,
+      analyzedAt: new Date().toISOString(),
+    },
+  };
+}
+
+// --- MULTI-TURN CLIENT-REPLY MERGE PIPELINE (TURN 2+) ---
+
+function buildTurnMergeSchema(validPillarKeys: string[]): Schema {
+  return {
+    type: Type.OBJECT,
+    properties: {
+      resolutions: {
+        type: Type.ARRAY,
+        description:
+          'Turn 1 missing decisions or open questions answered (fully or partially) by the client reply. Every item MUST include an exact verbatim evidenceQuote copied character-for-character from the [R#] client reply.',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            targetPillarKey: {
+              type: Type.STRING,
+              enum: validPillarKeys.length > 0 ? validPillarKeys : ['none'],
+              description:
+                'Exact pillarKey from the unresolved Turn 1 missing decisions list.',
+            },
+            targetQuestionId: {
+              type: Type.STRING,
+              description: 'Optional Turn 1 question ID answered by this quote.',
+            },
+            status: {
+              type: Type.STRING,
+              enum: ['resolved', 'partial'],
+              description:
+                'Use "partial" for any deferred promise ("Friday tak logo de dunga", "kal tak bhej dunga", "KYC pending") or half-answered pillar. Use "resolved" ONLY when concretely decided and ready.',
+            },
+            summary: {
+              type: Type.STRING,
+              description:
+                'Short, factual explanation of what was decided or promised.',
+            },
+            resolvedValue: {
+              type: Type.STRING,
+              description:
+                'Concise agreed value (e.g., "Launch Jan 25", "Razorpay KYC approved").',
+            },
+            evidenceQuote: {
+              type: Type.STRING,
+              description:
+                'REQUIRED verbatim substring copied EXACTLY from the new client reply.',
+            },
+            replyClauseIds: {
+              type: Type.ARRAY,
+              items: { type: Type.INTEGER },
+              description: '1-based [R#] clause IDs from the new client reply.',
+            },
+          },
+          required: [
+            'targetPillarKey',
+            'status',
+            'summary',
+            'evidenceQuote',
+            'replyClauseIds',
+          ],
+        },
+      },
+      conflicts: {
+        type: Type.ARRAY,
+        description:
+          'Contradictions against Turn 1 (e.g., lowered budget, shifted deadline, or reversed constraint).',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            kind: {
+              type: Type.STRING,
+              enum: ['budget', 'timeline', 'scope'],
+            },
+            title: { type: Type.STRING },
+            detail: { type: Type.STRING },
+            previousValue: { type: Type.STRING },
+            newValue: { type: Type.STRING },
+            evidenceQuote: {
+              type: Type.STRING,
+              description:
+                'REQUIRED verbatim substring copied EXACTLY from the new client reply.',
+            },
+            replyClauseIds: {
+              type: Type.ARRAY,
+              items: { type: Type.INTEGER },
+            },
+          },
+          required: ['kind', 'title', 'detail', 'evidenceQuote', 'replyClauseIds'],
+        },
+      },
+      scopeCreep: {
+        type: Type.ARRAY,
+        description:
+          'Net-new features/deliverables introduced in the reply that were NOT in Turn 1 and have NO matching budget increase (e.g., "admin dashboard", "mobile app", "analytics").',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            featureTitle: { type: Type.STRING },
+            detail: { type: Type.STRING },
+            evidenceQuote: {
+              type: Type.STRING,
+              description:
+                'REQUIRED verbatim substring copied EXACTLY from the new client reply.',
+            },
+            replyClauseIds: {
+              type: Type.ARRAY,
+              items: { type: Type.INTEGER },
+            },
+          },
+          required: ['featureTitle', 'detail', 'evidenceQuote', 'replyClauseIds'],
+        },
+      },
+      triageResolutions: {
+        type: Type.ARRAY,
+        description:
+          'Turn 1 tentative Needs_User_Call items that the client explicitly confirmed or deferred.',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            targetReqId: { type: Type.STRING },
+            decision: {
+              type: Type.STRING,
+              enum: ['confirmed', 'deferred'],
+            },
+            evidenceQuote: {
+              type: Type.STRING,
+              description:
+                'REQUIRED verbatim substring copied EXACTLY from the new client reply.',
+            },
+            replyClauseIds: {
+              type: Type.ARRAY,
+              items: { type: Type.INTEGER },
+            },
+          },
+          required: [
+            'targetReqId',
+            'decision',
+            'evidenceQuote',
+            'replyClauseIds',
+          ],
+        },
+      },
+      newRequirements: {
+        type: Type.ARRAY,
+        description:
+          'Other concrete non-creep constraints or details explicitly stated in the reply.',
+        items: {
+          type: Type.OBJECT,
+          properties: {
+            category: {
+              type: Type.STRING,
+              enum: [
+                'Deliverable',
+                'Feature',
+                'Constraint',
+                'Timeline',
+                'Responsibility',
+              ],
+            },
+            status: {
+              type: Type.STRING,
+              enum: ['Confirmed', 'Unclear', 'Needs_User_Call'],
+            },
+            statement: { type: Type.STRING },
+            evidenceQuote: {
+              type: Type.STRING,
+              description:
+                'REQUIRED verbatim substring copied EXACTLY from the new client reply.',
+            },
+            replyClauseIds: {
+              type: Type.ARRAY,
+              items: { type: Type.INTEGER },
+            },
+            riskNote: { type: Type.STRING },
+          },
+          required: [
+            'category',
+            'status',
+            'statement',
+            'evidenceQuote',
+            'replyClauseIds',
+          ],
+        },
+      },
+    },
+    required: ['resolutions', 'conflicts', 'scopeCreep'],
+  };
+}
+
+export interface TurnMergeGeminiParams {
+  previousAudit: BriefAnalysisResult;
+  clientReply: string;
+  turnNumber?: number;
+  customPillars?: PresetPillarRule[];
+  startedAt: number;
+  model?: string;
+}
+
+/**
+ * Executes Turn 2+ live Gemini reconciliation against a previous BriefReady audit,
+ * then runs the output through deterministic `computeTurnMerge` to verify every
+ * verbatim evidenceQuote, enforce Hinglish partial-promise guards, catch budget/timeline
+ * conflicts & unpriced scope creep, and compute exact clarity score deltas.
+ */
+export async function runGeminiTurnMerge(
+  params: TurnMergeGeminiParams
+): Promise<BriefAnalysisResult> {
+  const apiKey = process.env.GEMINI_API_KEY?.trim();
+  if (!apiKey) {
+    throw new Error('GEMINI_API_KEY is missing.');
+  }
+
+  const explicitModel = params.model?.trim();
+  const primaryModel =
+    explicitModel || process.env.GEMINI_MODEL?.trim() || DEFAULT_PRIMARY_MODEL;
+  const envFallback =
+    process.env.GEMINI_FALLBACK_MODEL?.trim() || DEFAULT_FALLBACK_MODEL;
+
+  const ai = new GoogleGenAI({ apiKey });
+
+  const normalizedReply = normalizeInput(params.clientReply);
+  const replyClauses = tokenizeClauses(normalizedReply);
+  const replyHinglish = analyzeHinglishBrief(replyClauses);
+  const hinglishNotes = formatHinglishSignalsForPrompt(replyHinglish);
+
+  const unresolvedDecisions = params.previousAudit.missingDecisions.filter(
+    (m) => !m.isResolved
+  );
+  const validPillarKeys = Array.from(
+    new Set(unresolvedDecisions.map((m) => m.pillarKey))
+  );
+  const openQuestions = params.previousAudit.questions.filter(
+    (q) => q.resolutionStatus !== 'resolved'
+  );
+  const pendingTriage = params.previousAudit.requirements.filter(
+    (r) => r.status === 'Needs_User_Call'
+  );
+
+  const systemInstruction = `You are BriefReady Multi-Turn Scope Reconciler.
+Compare a Turn 2+ client reply (indexed [R1]..[R${replyClauses.length}]) against the previous audit state.
+
+NON-NEGOTIABLE INVARIANTS:
+1. VERBATIM QUOTES ONLY: Every evidenceQuote MUST be copied character-for-character from the new client reply. Never paraphrase, translate, or fabricate quotes.
+2. PARTIAL PROMISES ARE NOT RESOLVED: Hinglish or English promises to send assets/KYC/domain later (e.g., "Friday tak logo de dunga", "kal tak bhej dunga", "KYC pending hai", "will send photos next week") MUST be marked status="partial", NEVER "resolved". And a weekday in an asset-delivery promise ("Friday tak logo de dunga") NEVER resolves the "deadline" (launch date) pillar.
+3. UNPRICED SCOPE CREEP: Any net-new feature or deliverable in the reply that was NOT in the Turn 1 brief (e.g., "admin dashboard", "mobile app", "analytics", "CRM integration") without a matching budget increase MUST be placed in scopeCreep (never silently confirmed).
+4. CONFLICTS: Flag any lowered budget, shortened/contradictory deadline, or reversed constraint against Turn 1 in conflicts.
+5. IGNORED BLOCKERS STAY OPEN: Do NOT emit resolutions for Turn 1 questions or missing decisions that the client ignored.`;
+
+  const userPrompt = `PREVIOUS BRIEF (TURN ${params.previousAudit.turnNumber ?? 1}):
+${params.previousAudit.rawInput}
+
+UNRESOLVED MISSING DECISIONS:
+${
+  unresolvedDecisions.length > 0
+    ? unresolvedDecisions
+        .map((m) => `- pillarKey="${m.pillarKey}" | ${m.label} (${m.priority})`)
+        .join('\n')
+    : 'None'
+}
+
+OPEN CLIENT QUESTIONS:
+${
+  openQuestions.length > 0
+    ? openQuestions
+        .map((q) => `- id="${q.id}" [${q.priority}]: ${q.question}`)
+        .join('\n')
+    : 'None'
+}
+
+PENDING TENTATIVE ITEMS (Needs_User_Call):
+${
+  pendingTriage.length > 0
+    ? pendingTriage
+        .map((r) => `- id="${r.id}": ${r.statement}`)
+        .join('\n')
+    : 'None'
+}${
+    hinglishNotes
+      ? `\n\nHINGLISH / CHAT / INR SIGNALS IN NEW REPLY:\n${hinglishNotes}`
+      : ''
+  }
+
+NEW CLIENT REPLY (INDEXED [R#]):
+${formatReplyClausesForPrompt(replyClauses)}
+
+Reconcile the new reply strictly against the previous audit.`;
+
+  const mergeSchema = buildTurnMergeSchema(validPillarKeys);
+
+  let modelUsed = primaryModel;
+  let aiProposal: AiMergeProposal;
+  let warning: string | undefined;
+
+  try {
+    aiProposal = await generateStructured<AiMergeProposal>({
+      ai,
+      model: primaryModel,
+      systemInstruction,
+      userPrompt,
+      schema: mergeSchema,
+      label: `Turn Merge (${primaryModel})`,
+    });
+  } catch (primaryErr) {
+    if (explicitModel || envFallback === primaryModel) {
+      throw primaryErr;
+    }
+    modelUsed = envFallback;
+    aiProposal = await generateStructured<AiMergeProposal>({
+      ai,
+      model: envFallback,
+      systemInstruction,
+      userPrompt,
+      schema: mergeSchema,
+      label: `Turn Merge Fallback (${envFallback})`,
+    });
+    warning = `Primary model (${primaryModel}) was busy; reconciled smoothly using ${envFallback}.`;
+  }
+
+  const { mergedResult } = computeTurnMerge({
+    previousAudit: params.previousAudit,
+    clientReply: normalizedReply,
+    turnNumber: params.turnNumber,
+    customPillars: params.customPillars,
+    aiProposedMerge: aiProposal,
+  });
+
+  return {
+    ...mergedResult,
+    meta: {
+      ...mergedResult.meta,
+      mode: 'live_ai',
+      modelUsed,
+      latencyMs: Math.max(1, Date.now() - params.startedAt),
       warning,
       analyzedAt: new Date().toISOString(),
     },

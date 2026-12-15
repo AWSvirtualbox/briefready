@@ -14,6 +14,13 @@ export type RequirementCategory =
 
 export type RequirementStatus = 'Confirmed' | 'Unclear' | 'Needs_User_Call';
 
+export type ResolutionStatus =
+  | 'resolved'
+  | 'partial'
+  | 'still_open'
+  | 'conflict'
+  | 'scope_creep';
+
 export type QuestionPriority = 'P1' | 'P2' | 'P3';
 
 export type VagueTermCategory =
@@ -90,6 +97,10 @@ export interface ExtractedRequirement {
   assumption_audit_passed: boolean;
   /** HITL user triage state for borderline items */
   triage_decision?: 'pending' | 'confirmed' | 'ask_client';
+  /** 1-based turn number when this requirement was introduced (defaults to 1) */
+  addedInTurn?: number;
+  /** True when added in Turn 2+ without a matching budget increase */
+  isScopeCreep?: boolean;
 }
 
 export interface MissingDecision {
@@ -101,6 +112,12 @@ export interface MissingDecision {
   isResolved: boolean;
   reason: string;
   priority: QuestionPriority;
+  /** Turn 2+ reconciliation status */
+  resolutionStatus?: ResolutionStatus;
+  /** Verbatim quote from the client reply supporting resolved/partial status */
+  evidenceQuote?: string;
+  /** Turn number in which this missing decision was resolved */
+  resolvedInTurn?: number;
 }
 
 export interface DeliverableItem {
@@ -121,6 +138,12 @@ export interface ClientQuestion {
   sourceRef?: string;
   /** Linked requirement ID if added dynamically via HITL "Ask Client" */
   fromTriageId?: string;
+  /** Turn 2+ reconciliation status so resolved questions can collapse cleanly */
+  resolutionStatus?: ResolutionStatus;
+  /** Verbatim quote from the client reply answering or partially answering this question */
+  evidenceQuote?: string;
+  /** Turn number in which this question was resolved */
+  resolvedInTurn?: number;
 }
 
 export interface AdversarialAuditAction {
@@ -158,6 +181,42 @@ export interface AnalysisMeta {
   analyzedAt: string;
 }
 
+export interface DiffChange {
+  id: string;
+  status: ResolutionStatus;
+  /** Short human-readable heading for the diff card */
+  title: string;
+  /** Concise explanation of the resolution, partial promise, conflict, or scope creep */
+  detail: string;
+  /** Verbatim substring sliced from the Turn 2+ client reply */
+  evidenceQuote?: string;
+  /** 1-based [R#] clause indices inside the Turn 2+ client reply */
+  replyClauseIds?: number[];
+  /** Previous turn claim/value (populated for conflicts or updates) */
+  previousValue?: string;
+  /** New turn claim/value */
+  newValue?: string;
+  /** Linked pillar key when tied to a preset or custom pillar */
+  pillarKey?: string;
+  /** Linked Turn 1 ClientQuestion ID when tied to a specific question */
+  questionId?: string;
+  /** Severity/ordering priority */
+  priority?: QuestionPriority;
+}
+
+export interface MergeDiffSummary {
+  turnNumber: number;
+  previousScore: number;
+  newScore: number;
+  scoreDelta: number;
+  resolvedCount: number;
+  partialCount: number;
+  stillOpenCount: number;
+  conflictCount: number;
+  scopeCreepCount: number;
+  changes: DiffChange[];
+}
+
 export interface BriefAnalysisResult {
   rawInput: string;
   presetId: PresetId;
@@ -174,6 +233,25 @@ export interface BriefAnalysisResult {
   auditLog: AdversarialAuditAction[];
   clarity: ClarityScoreBreakdown;
   meta: AnalysisMeta;
+  /** 1-based audit turn number (undefined or 1 for Turn 1) */
+  turnNumber?: number;
+  /** Latest pasted client reply text (Turn 2+ only) */
+  clientReply?: string;
+  /** 1-based [R#] indexed clauses sliced from clientReply (Turn 2+ only) */
+  replyClauses?: IndexedClause[];
+  /** Visual diff summary comparing this turn against the previous turn (Turn 2+ only) */
+  diffSummary?: MergeDiffSummary;
+}
+
+export interface AuditTurn {
+  turnNumber: number;
+  /** Raw client message pasted in this turn (Turn 1 = initial brief, Turn 2+ = client reply) */
+  rawInput: string;
+  /** Full analysis snapshot produced for this turn */
+  result: BriefAnalysisResult;
+  /** Visual diff reconciliation against the prior turn (undefined for Turn 1) */
+  diff?: MergeDiffSummary;
+  createdAt: string;
 }
 
 export interface AnalyzeRequestPayload {
@@ -181,6 +259,10 @@ export interface AnalyzeRequestPayload {
   presetId: PresetId;
   /** Optional active pillar overrides from localStorage preset store */
   customPillars?: PresetPillarRule[];
+  /** Previous turn's audit result when merging a Turn 2+ client reply */
+  previousAudit?: BriefAnalysisResult;
+  /** Optional explicit 1-based turn number (defaults to previousAudit.turnNumber + 1) */
+  turnNumber?: number;
 }
 
 export interface PresetPillarRule {

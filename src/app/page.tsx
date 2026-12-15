@@ -1,13 +1,16 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw, Undo2 } from 'lucide-react';
+import { History, RefreshCw, Undo2 } from 'lucide-react';
 import AuditInspectorModal from '@/components/AuditInspectorModal';
 import BucketSection from '@/components/BucketSection';
 import ClientQuestions from '@/components/ClientQuestions';
+import DiffSummaryPanel from '@/components/DiffSummaryPanel';
 import Header, { type CopyExportFormat } from '@/components/Header';
 import HitleTriageBar from '@/components/HitleTriageBar';
-import InputComposer from '@/components/InputComposer';
+import InputComposer, {
+  ClientReplyComposer,
+} from '@/components/InputComposer';
 import PresetEditorModal from '@/components/PresetEditorModal';
 import ProjectTypeMenu from '@/components/ProjectTypeMenu';
 import SourcePane, { type HighlightTone } from '@/components/SourcePane';
@@ -33,6 +36,7 @@ import {
   type StoredPresetRubrics,
 } from '@/lib/presetStore';
 import type {
+  AuditTurn,
   BriefAnalysisResult,
   ClientQuestion,
   ExtractedRequirement,
@@ -57,6 +61,8 @@ interface PersistedWorkspaceState {
   presetId: PresetId;
   isManualPreset?: boolean;
   result: BriefAnalysisResult | null;
+  turns?: AuditTurn[];
+  activeTurnIndex?: number;
   triageUndoStack: TriageUndoRecord[];
   includeSetupContent?: boolean;
   includeDesignRefs?: boolean;
@@ -141,9 +147,17 @@ export default function HomePage() {
   const [rawInput, setRawInput] = useState('');
   const [presetId, setPresetId] = useState<PresetId>(DEFAULT_PRESET_ID);
   const [isManualPreset, setIsManualPreset] = useState(false);
-  const [result, setResult] = useState<BriefAnalysisResult | null>(null);
+
+  // Multi-turn audit history (Turn 1 = initial brief, Turn 2+ = merged client replies)
+  const [turns, setTurns] = useState<AuditTurn[]>([]);
+  const [activeTurnIndex, setActiveTurnIndex] = useState(0);
+
   const [isAnalyzing, setIsAnalyzing] = useState(false);
+  const [isMergingReply, setIsMergingReply] = useState(false);
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
+  const [mergeErrorMessage, setMergeErrorMessage] = useState<string | null>(
+    null
+  );
   const [hasHydratedStorage, setHasHydratedStorage] = useState(false);
 
   // Custom scoping pillar rubrics (persisted in localStorage under briefready:presets:v1)
@@ -161,13 +175,28 @@ export default function HomePage() {
   const [includeDesignRefs, setIncludeDesignRefs] = useState(false);
   const [excludedQuestionIds, setExcludedQuestionIds] = useState<string[]>([]);
 
+  // Active turn & derived result
+  const safeActiveTurnIndex =
+    turns.length > 0
+      ? Math.max(0, Math.min(activeTurnIndex, turns.length - 1))
+      : 0;
+  const activeTurn = turns.length > 0 ? turns[safeActiveTurnIndex] : null;
+  const result = activeTurn?.result ?? null;
+  const isViewingHistoricalTurn =
+    turns.length > 1 && safeActiveTurnIndex < turns.length - 1;
+
   // Refs to prevent stale closures & hydration race conditions
   const rawInputRef = useRef('');
   const presetIdRef = useRef<PresetId>(DEFAULT_PRESET_ID);
   const presetStoreRef = useRef<StoredPresetRubrics>(presetStore);
+  const turnsRef = useRef<AuditTurn[]>(turns);
   const hasUserEditedRef = useRef(false);
   const analysisRequestIdRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+
+  useEffect(() => {
+    turnsRef.current = turns;
+  }, [turns]);
 
   // Evidence-anchor spotlight state
   const [activeClauseIds, setActiveClauseIds] = useState<number[]>([]);
@@ -203,6 +232,19 @@ export default function HomePage() {
     };
   }, []);
 
+  // Helper to mutate the currently viewed turn's result cleanly
+  const updateActiveTurnResult = (
+    updater: (current: BriefAnalysisResult) => BriefAnalysisResult
+  ) => {
+    setTurns((prevTurns) => {
+      if (prevTurns.length === 0) return prevTurns;
+      const idx = Math.max(0, Math.min(activeTurnIndex, prevTurns.length - 1));
+      return prevTurns.map((turn, i) =>
+        i === idx ? { ...turn, result: updater(turn.result) } : turn
+      );
+    });
+  };
+
   // Hydrate workspace + custom preset rubrics from localStorage on mount
   useEffect(() => {
     const timer = window.setTimeout(() => {
@@ -219,9 +261,23 @@ export default function HomePage() {
             const hydratedRawInput =
               typeof parsed.rawInput === 'string' ? parsed.rawInput : '';
             const savedResult = parsed.result ?? null;
+            const savedTurns = Array.isArray(parsed.turns)
+              ? parsed.turns.filter(
+                  (t): t is AuditTurn =>
+                    Boolean(t) &&
+                    typeof t.turnNumber === 'number' &&
+                    Boolean(t.result && typeof t.result.rawInput === 'string')
+                )
+              : [];
+
+            const latestSavedResult =
+              savedTurns.length > 0
+                ? savedTurns[savedTurns.length - 1].result
+                : savedResult;
+
             const savedResultPresetId =
-              savedResult && isValidPresetId(savedResult.presetId)
-                ? savedResult.presetId
+              latestSavedResult && isValidPresetId(latestSavedResult.presetId)
+                ? latestSavedResult.presetId
                 : null;
             const savedDraftPresetId = isValidPresetId(parsed.presetId)
               ? parsed.presetId
@@ -240,15 +296,53 @@ export default function HomePage() {
             if (typeof parsed.isManualPreset === 'boolean') {
               setIsManualPreset(parsed.isManualPreset);
             }
-            if (savedResult) {
-              setResult({
+
+            if (savedTurns.length > 0) {
+              const normalizedTurns: AuditTurn[] = savedTurns.map((t) => ({
+                ...t,
+                result: {
+                  ...t.result,
+                  presetId: isValidPresetId(t.result.presetId)
+                    ? t.result.presetId
+                    : hydratedPresetId,
+                  deliverables: Array.isArray(t.result.deliverables)
+                    ? t.result.deliverables
+                    : [],
+                },
+              }));
+              const hydratedIdx =
+                typeof parsed.activeTurnIndex === 'number'
+                  ? Math.max(
+                      0,
+                      Math.min(
+                        parsed.activeTurnIndex,
+                        normalizedTurns.length - 1
+                      )
+                    )
+                  : normalizedTurns.length - 1;
+              turnsRef.current = normalizedTurns;
+              setTurns(normalizedTurns);
+              setActiveTurnIndex(hydratedIdx);
+            } else if (savedResult) {
+              const hydratedSingle: BriefAnalysisResult = {
                 ...savedResult,
                 presetId: hydratedPresetId,
                 deliverables: Array.isArray(savedResult.deliverables)
                   ? savedResult.deliverables
                   : [],
-              });
+              };
+              const initialTurn: AuditTurn = {
+                turnNumber: hydratedSingle.turnNumber ?? 1,
+                rawInput: hydratedSingle.clientReply ?? hydratedSingle.rawInput,
+                result: hydratedSingle,
+                diff: hydratedSingle.diffSummary,
+                createdAt: hydratedSingle.meta?.analyzedAt ?? '',
+              };
+              turnsRef.current = [initialTurn];
+              setTurns([initialTurn]);
+              setActiveTurnIndex(0);
             }
+
             if (Array.isArray(parsed.triageUndoStack)) {
               const safeStack: TriageUndoRecord[] = parsed.triageUndoStack
                 .filter(
@@ -291,12 +385,12 @@ export default function HomePage() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // Auto-save workspace state to localStorage
+  // Auto-save workspace state (including multi-turn history) to localStorage
   useEffect(() => {
     if (!hasHydratedStorage) return;
 
     try {
-      if (!result && rawInput.trim().length === 0) {
+      if (turns.length === 0 && rawInput.trim().length === 0) {
         window.localStorage.removeItem(WORKSPACE_STORAGE_KEY);
         return;
       }
@@ -307,6 +401,8 @@ export default function HomePage() {
         presetId,
         isManualPreset,
         result,
+        turns,
+        activeTurnIndex: safeActiveTurnIndex,
         triageUndoStack,
         includeSetupContent,
         includeDesignRefs,
@@ -326,6 +422,8 @@ export default function HomePage() {
     presetId,
     isManualPreset,
     result,
+    turns,
+    safeActiveTurnIndex,
     triageUndoStack,
     includeSetupContent,
     includeDesignRefs,
@@ -351,7 +449,11 @@ export default function HomePage() {
         setActiveTab('scope');
       } else if (e.key === '2') {
         setActiveTab('reply');
-      } else if (e.key === 'Escape' && !isAuditModalOpen && !isPresetEditorOpen) {
+      } else if (
+        e.key === 'Escape' &&
+        !isAuditModalOpen &&
+        !isPresetEditorOpen
+      ) {
         setActiveClauseIds([]);
       }
     };
@@ -365,6 +467,7 @@ export default function HomePage() {
     const excludedSet = new Set(excludedQuestionIds);
     return result.questions.filter(
       (q) =>
+        q.resolutionStatus !== 'resolved' &&
         (q.priority === 'P1' ||
           (q.priority === 'P2' && includeSetupContent) ||
           (q.priority === 'P3' && includeDesignRefs)) &&
@@ -372,10 +475,21 @@ export default function HomePage() {
     );
   }, [result, includeSetupContent, includeDesignRefs, excludedQuestionIds]);
 
+  const replyClauseIdOffset = useMemo(() => {
+    if (!result?.replyClauses?.length) return 0;
+    const replyLen = result.replyClauses.length;
+    if (result.clauses.length < replyLen) return 0;
+    const firstShifted = result.clauses[result.clauses.length - replyLen];
+    return firstShifted ? firstShifted.id - 1 : 0;
+  }, [result]);
+
   const activePillarCounts = useMemo(() => {
     const counts: Partial<Record<PresetId, number>> = {};
     for (const preset of PRESET_LIST) {
-      counts[preset.id] = getActivePillarsForPreset(preset.id, presetStore).length;
+      counts[preset.id] = getActivePillarsForPreset(
+        preset.id,
+        presetStore
+      ).length;
     }
     return counts;
   }, [presetStore]);
@@ -447,6 +561,7 @@ export default function HomePage() {
     const requestId = ++analysisRequestIdRef.current;
 
     setErrorMessage(null);
+    setMergeErrorMessage(null);
     setIsAnalyzing(true);
     setActiveClauseIds([]);
 
@@ -481,15 +596,27 @@ export default function HomePage() {
         ? analyzed.presetId
         : requestedPresetId;
 
-      presetIdRef.current = resolvedPresetId;
-      setPresetId(resolvedPresetId);
-      setResult({
+      const normalizedResult: BriefAnalysisResult = {
         ...analyzed,
         presetId: resolvedPresetId,
+        turnNumber: 1,
         deliverables: Array.isArray(analyzed.deliverables)
           ? analyzed.deliverables
           : [],
-      });
+      };
+
+      const turn1: AuditTurn = {
+        turnNumber: 1,
+        rawInput: sourceText,
+        result: normalizedResult,
+        createdAt: normalizedResult.meta.analyzedAt,
+      };
+
+      presetIdRef.current = resolvedPresetId;
+      turnsRef.current = [turn1];
+      setPresetId(resolvedPresetId);
+      setTurns([turn1]);
+      setActiveTurnIndex(0);
       setTriageUndoStack([]);
       setIncludeSetupContent(false);
       setIncludeDesignRefs(false);
@@ -510,6 +637,129 @@ export default function HomePage() {
     }
   };
 
+  // --- Turn 2+ Client-Reply Merge & Undo Last Merge ---
+
+  const handleUndoLastMerge = () => {
+    const currentTurns = turnsRef.current;
+    if (currentTurns.length <= 1) return;
+
+    const removedTurn = currentTurns[currentTurns.length - 1];
+    const nextTurns = currentTurns.slice(0, -1);
+    turnsRef.current = nextTurns;
+    setTurns(nextTurns);
+    setActiveTurnIndex(nextTurns.length - 1);
+    setActiveClauseIds([]);
+    setMergeErrorMessage(null);
+
+    showToast({
+      message: `Undid Turn ${removedTurn.turnNumber} merge`,
+    });
+  };
+
+  const handleMergeClientReply = async (
+    replyText: string
+  ): Promise<boolean> => {
+    const currentTurns = turnsRef.current;
+    if (currentTurns.length === 0) return false;
+
+    const latestTurn = currentTurns[currentTurns.length - 1];
+    const nextTurnNumber = latestTurn.turnNumber + 1;
+    const activePreset = latestTurn.result.presetId;
+    const activeStore = presetStoreRef.current;
+    const customPillars = isPresetCustomized(activePreset, activeStore)
+      ? getActivePillarsForPreset(activePreset, activeStore)
+      : latestTurn.result.activePillars;
+
+    const requestId = ++analysisRequestIdRef.current;
+    setMergeErrorMessage(null);
+    setIsMergingReply(true);
+    setActiveClauseIds([]);
+
+    try {
+      const response = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          rawInput: replyText,
+          presetId: activePreset,
+          previousAudit: latestTurn.result,
+          turnNumber: nextTurnNumber,
+          ...(customPillars ? { customPillars } : {}),
+        }),
+      });
+
+      const data = await response.json();
+
+      if (requestId !== analysisRequestIdRef.current) {
+        return false;
+      }
+
+      if (!response.ok) {
+        setMergeErrorMessage(
+          typeof data?.error === 'string'
+            ? data.error
+            : `Merge failed (${response.status}). Please try again.`
+        );
+        return false;
+      }
+
+      const merged = data as BriefAnalysisResult;
+      const normalizedMerged: BriefAnalysisResult = {
+        ...merged,
+        presetId: isValidPresetId(merged.presetId)
+          ? merged.presetId
+          : activePreset,
+        turnNumber: merged.turnNumber ?? nextTurnNumber,
+        deliverables: Array.isArray(merged.deliverables)
+          ? merged.deliverables
+          : [],
+      };
+
+      const nextTurn: AuditTurn = {
+        turnNumber: normalizedMerged.turnNumber ?? nextTurnNumber,
+        rawInput: replyText,
+        result: normalizedMerged,
+        diff: normalizedMerged.diffSummary,
+        createdAt: normalizedMerged.meta.analyzedAt,
+      };
+
+      const updatedTurns = [...currentTurns, nextTurn];
+      turnsRef.current = updatedTurns;
+      setTurns(updatedTurns);
+      setActiveTurnIndex(updatedTurns.length - 1);
+      setActiveTab('scope');
+      setMobileTab('review');
+
+      const diff = normalizedMerged.diffSummary;
+      const deltaLabel = diff
+        ? ` · ${diff.previousScore} → ${diff.newScore} (${diff.scoreDelta >= 0 ? '+' : ''}${diff.scoreDelta})`
+        : '';
+
+      showToast(
+        {
+          message: `Turn ${nextTurn.turnNumber} merged${deltaLabel}`,
+          undoLabel: 'Undo merge',
+          onUndo: handleUndoLastMerge,
+        },
+        6000
+      );
+
+      return true;
+    } catch {
+      if (requestId !== analysisRequestIdRef.current) {
+        return false;
+      }
+      setMergeErrorMessage(
+        'Could not reach the merge service. Check your connection and try again.'
+      );
+      return false;
+    } finally {
+      if (requestId === analysisRequestIdRef.current) {
+        setIsMergingReply(false);
+      }
+    }
+  };
+
   const handleSaveCustomPillars = (
     targetPresetId: PresetId,
     nextPillars: PresetPillarRule[]
@@ -521,7 +771,12 @@ export default function HomePage() {
     showToast({ message: 'Saved custom checks' });
 
     if (result) {
-      void runAnalysis(result.rawInput, targetPresetId, isManualPreset, nextStore);
+      void runAnalysis(
+        result.rawInput,
+        targetPresetId,
+        isManualPreset,
+        nextStore
+      );
     }
   };
 
@@ -533,7 +788,12 @@ export default function HomePage() {
     showToast({ message: 'Reset checks to defaults' });
 
     if (result) {
-      void runAnalysis(result.rawInput, targetPresetId, isManualPreset, nextStore);
+      void runAnalysis(
+        result.rawInput,
+        targetPresetId,
+        isManualPreset,
+        nextStore
+      );
     }
   };
 
@@ -542,7 +802,8 @@ export default function HomePage() {
       rawInput: rawInputRef.current,
       presetId: presetIdRef.current,
       isManualPreset,
-      result,
+      turns: turnsRef.current,
+      activeTurnIndex: safeActiveTurnIndex,
       triageUndoStack,
       activeTab,
       includeSetupContent,
@@ -561,12 +822,16 @@ export default function HomePage() {
 
     rawInputRef.current = '';
     presetIdRef.current = DEFAULT_PRESET_ID;
-    setResult(null);
+    turnsRef.current = [];
+    setTurns([]);
+    setActiveTurnIndex(0);
     setRawInput('');
     setPresetId(DEFAULT_PRESET_ID);
     setIsManualPreset(false);
     setIsAnalyzing(false);
+    setIsMergingReply(false);
     setErrorMessage(null);
+    setMergeErrorMessage(null);
     setActiveClauseIds([]);
     setTriageUndoStack([]);
     setIncludeSetupContent(false);
@@ -577,7 +842,7 @@ export default function HomePage() {
     setActiveTab('scope');
     setMobileTab('review');
 
-    if (previousSnapshot.result) {
+    if (previousSnapshot.turns.length > 0) {
       showToast(
         {
           message: 'Started a fresh brief',
@@ -585,10 +850,12 @@ export default function HomePage() {
           onUndo: () => {
             rawInputRef.current = previousSnapshot.rawInput;
             presetIdRef.current = previousSnapshot.presetId;
+            turnsRef.current = previousSnapshot.turns;
             setRawInput(previousSnapshot.rawInput);
             setPresetId(previousSnapshot.presetId);
             setIsManualPreset(previousSnapshot.isManualPreset);
-            setResult(previousSnapshot.result);
+            setTurns(previousSnapshot.turns);
+            setActiveTurnIndex(previousSnapshot.activeTurnIndex);
             setTriageUndoStack(previousSnapshot.triageUndoStack);
             setActiveTab(previousSnapshot.activeTab);
             setIncludeSetupContent(previousSnapshot.includeSetupContent);
@@ -660,8 +927,7 @@ export default function HomePage() {
   // --- Triage Mutations + Live Clarity Recalculation ---
 
   const restoreTriageRecord = (record: TriageUndoRecord) => {
-    setResult((curr) => {
-      if (!curr) return curr;
+    updateActiveTurnResult((curr) => {
       const restoredReqs = curr.requirements.map((req) =>
         req.id === record.reqId ? record.originalRequirement : req
       );
@@ -753,12 +1019,12 @@ export default function HomePage() {
       addedQuestionId,
     };
 
-    setResult({
-      ...result,
+    updateActiveTurnResult((curr) => ({
+      ...curr,
       requirements: nextRequirements,
       questions: nextQuestions,
       clarity: nextClarity,
-    });
+    }));
 
     setTriageUndoStack((prev) => [
       record,
@@ -785,25 +1051,32 @@ export default function HomePage() {
     nextValue: string,
     isResolved: boolean
   ) => {
-    if (!result) return;
+    updateActiveTurnResult((curr) => {
+      const nextMissingDecisions = curr.missingDecisions.map((decision) =>
+        decision.id === decisionId
+          ? {
+              ...decision,
+              value: nextValue,
+              isResolved,
+              resolutionStatus: isResolved
+                ? ('resolved' as const)
+                : ('still_open' as const),
+            }
+          : decision
+      );
 
-    const nextMissingDecisions = result.missingDecisions.map((decision) =>
-      decision.id === decisionId
-        ? { ...decision, value: nextValue, isResolved }
-        : decision
-    );
+      const nextClarity = calculateClarityScore(
+        curr.requirements,
+        nextMissingDecisions,
+        curr.presetId,
+        curr.activePillars
+      );
 
-    const nextClarity = calculateClarityScore(
-      result.requirements,
-      nextMissingDecisions,
-      result.presetId,
-      result.activePillars
-    );
-
-    setResult({
-      ...result,
-      missingDecisions: nextMissingDecisions,
-      clarity: nextClarity,
+      return {
+        ...curr,
+        missingDecisions: nextMissingDecisions,
+        clarity: nextClarity,
+      };
     });
   };
 
@@ -841,28 +1114,26 @@ export default function HomePage() {
       if (updates.priority === 'P3') setIncludeDesignRefs(true);
     }
 
-    setResult({
-      ...result,
-      questions: result.questions.map((q) =>
+    updateActiveTurnResult((curr) => ({
+      ...curr,
+      questions: curr.questions.map((q) =>
         q.id === id ? { ...q, ...updates } : q
       ),
-    });
+    }));
   };
 
   const handleDeleteQuestion = (id: string) => {
-    if (!result) return;
     setExcludedQuestionIds((prev) => prev.filter((item) => item !== id));
-    setResult({
-      ...result,
-      questions: result.questions.filter((q) => q.id !== id),
-    });
+    updateActiveTurnResult((curr) => ({
+      ...curr,
+      questions: curr.questions.filter((q) => q.id !== id),
+    }));
   };
 
   const handleAddQuestion = (item: {
     question: string;
     priority: QuestionPriority;
   }) => {
-    if (!result) return;
     const categoryLabel =
       item.priority === 'P1'
         ? 'Scope & Deadline'
@@ -870,7 +1141,6 @@ export default function HomePage() {
           ? 'Content & Ownership'
           : 'Design & Polish';
 
-    // Auto-enable matching priority toggle so custom P2/P3 questions appear immediately in the preview
     if (item.priority === 'P2') {
       setIncludeSetupContent(true);
     } else if (item.priority === 'P3') {
@@ -885,10 +1155,10 @@ export default function HomePage() {
       sourceRef: 'Custom question',
     };
 
-    setResult({
-      ...result,
-      questions: [...result.questions, customQuestion],
-    });
+    updateActiveTurnResult((curr) => ({
+      ...curr,
+      questions: [...curr.questions, customQuestion],
+    }));
   };
 
   // Derived workspace counts
@@ -930,6 +1200,8 @@ export default function HomePage() {
       )
     : null;
 
+  const nextTurnNumber =
+    turns.length > 0 ? turns[turns.length - 1].turnNumber + 1 : 2;
   const showWorkspace = Boolean(result) && !isAnalyzing;
 
   return (
@@ -1028,7 +1300,7 @@ export default function HomePage() {
                   />
                 </div>
 
-                {/* Right Pane: Readiness + 2 Focused Tabs */}
+                {/* Right Pane: Readiness + Turn History + Reply Merge + 2 Focused Tabs */}
                 <section
                   aria-label="Scope review workspace"
                   className={`flex flex-col gap-5 lg:col-span-7 ${
@@ -1060,7 +1332,7 @@ export default function HomePage() {
                         isAutoSelected={isAutoSelectedPreset}
                         activePillarCounts={activePillarCounts}
                         customizedPresetIds={customizedPresetIds}
-                        disabled={isAnalyzing}
+                        disabled={isAnalyzing || isMergingReply}
                         onSelectPreset={(nextPreset) =>
                           runAnalysis(result.rawInput, nextPreset, true)
                         }
@@ -1081,6 +1353,61 @@ export default function HomePage() {
                     <p className="mt-2.5 text-[13px] text-zinc-500 dark:text-zinc-400">
                       {readiness.summary}
                     </p>
+
+                    {/* Turn History Switcher + Undo Last Merge (Visible when 2+ turns exist) */}
+                    {turns.length > 1 && (
+                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                            <History
+                              className="h-3.5 w-3.5"
+                              aria-hidden="true"
+                            />
+                            <span>Turns:</span>
+                          </span>
+                          <div
+                            role="group"
+                            aria-label="Audit turn history"
+                            className="inline-flex flex-wrap items-center gap-1"
+                          >
+                            {turns.map((turn, idx) => {
+                              const isSelected = idx === safeActiveTurnIndex;
+                              return (
+                                <button
+                                  key={turn.turnNumber}
+                                  type="button"
+                                  aria-pressed={isSelected}
+                                  onClick={() => {
+                                    setActiveTurnIndex(idx);
+                                    setActiveClauseIds([]);
+                                  }}
+                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                                    isSelected
+                                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                                      : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-zinc-100'
+                                  }`}
+                                >
+                                  <span>Turn {turn.turnNumber}</span>
+                                  <span className="font-mono text-[10px] opacity-75">
+                                    {turn.result.clarity.score}
+                                  </span>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <button
+                          type="button"
+                          onClick={handleUndoLastMerge}
+                          disabled={isMergingReply}
+                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                        >
+                          <Undo2 className="h-3 w-3" aria-hidden="true" />
+                          <span>Undo Last Merge</span>
+                        </button>
+                      </div>
+                    )}
 
                     {/* Subtle Offline Fallback Strip */}
                     {(result.meta.mode === 'offline_fallback' ||
@@ -1110,6 +1437,15 @@ export default function HomePage() {
                       </div>
                     )}
                   </div>
+
+                  {/* Paste Client Reply (Turn 2+) Composer */}
+                  <ClientReplyComposer
+                    nextTurnNumber={nextTurnNumber}
+                    isMerging={isMergingReply}
+                    errorMessage={mergeErrorMessage}
+                    isViewingHistoricalTurn={isViewingHistoricalTurn}
+                    onMergeReply={handleMergeClientReply}
+                  />
 
                   {/* 2-Tab Underline Navigation */}
                   <div
@@ -1164,6 +1500,14 @@ export default function HomePage() {
                   <div className="space-y-4">
                     {activeTab === 'scope' && (
                       <>
+                        {result.diffSummary && (
+                          <DiffSummaryPanel
+                            diffSummary={result.diffSummary}
+                            replyClauseIdOffset={replyClauseIdOffset}
+                            onSpotlightClauses={handleSpotlightClauses}
+                          />
+                        )}
+
                         <HitleTriageBar
                           pendingItems={pendingTriageItems}
                           activeClauseIds={activeClauseIds}
@@ -1194,6 +1538,8 @@ export default function HomePage() {
                       <ClientQuestions
                         questions={result.questions}
                         presetId={result.presetId}
+                        diffSummary={result.diffSummary}
+                        turnNumber={result.turnNumber}
                         includeSetupContent={includeSetupContent}
                         includeDesignRefs={includeDesignRefs}
                         excludedQuestionIds={excludedQuestionIds}

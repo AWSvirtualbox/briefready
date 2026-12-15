@@ -3,6 +3,9 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
+  CheckCircle2,
+  ChevronDown,
+  ChevronRight,
   Copy,
   Mail,
   MessageCircle,
@@ -12,20 +15,28 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
+import type { HighlightTone } from '@/components/SourcePane';
 import {
   copyToClipboard,
   formatQuestionsForEmail,
   formatQuestionsForWhatsApp,
   sanitizeClientQuestionText,
 } from '@/lib/exporter';
-import type { ClientQuestion, PresetId, QuestionPriority } from '@/lib/types';
-import type { HighlightTone } from '@/components/SourcePane';
+import type {
+  ClientQuestion,
+  MergeDiffSummary,
+  PresetId,
+  QuestionPriority,
+} from '@/lib/types';
 
-type MessageTone = 'whatsapp' | 'email';
+type MessageChannel = 'whatsapp' | 'email';
+type ReplyLanguageTone = 'english' | 'hinglish';
 
 interface ClientQuestionsProps {
   questions: ClientQuestion[];
   presetId: PresetId;
+  diffSummary?: MergeDiffSummary;
+  turnNumber?: number;
   includeSetupContent: boolean;
   includeDesignRefs: boolean;
   excludedQuestionIds: string[];
@@ -66,9 +77,206 @@ function extractClauseIds(sourceRef?: string): number[] {
   return Array.from(new Set(ids));
 }
 
+function buildSmartFollowUpMessage(params: {
+  channel: MessageChannel;
+  languageTone: ReplyLanguageTone;
+  openQuestions: ClientQuestion[];
+  presetId: PresetId;
+  diffSummary?: MergeDiffSummary;
+}): string {
+  const { channel, languageTone, openQuestions, presetId, diffSummary } = params;
+
+  // Turn 1 + Crisp English preserves the exact existing exporter output
+  if (!diffSummary && languageTone === 'english') {
+    return channel === 'whatsapp'
+      ? formatQuestionsForWhatsApp(openQuestions, presetId)
+      : formatQuestionsForEmail(openQuestions, presetId);
+  }
+
+  const cleanQuestions = openQuestions
+    .map((q) => sanitizeClientQuestionText(q.question) || q.question.trim())
+    .filter(Boolean);
+
+  // Turn 1 + Friendly Hinglish
+  if (!diffSummary && languageTone === 'hinglish') {
+    const lines: string[] = [];
+    if (channel === 'email') {
+      lines.push('Subject: Quick clarifications before final quote');
+      lines.push('');
+      lines.push('Hi,');
+      lines.push('');
+      lines.push(
+        'Project details share karne ke liye thanks! Accurate quote aur timeline lock karne ke liye bas yeh quick points confirm kar dijiye:'
+      );
+    } else {
+      lines.push(
+        'Hi! Details share karne ke liye thanks. Quote aur timeline lock karne se pehle bas yeh quick points confirm kar dijiye:'
+      );
+    }
+
+    if (cleanQuestions.length > 0) {
+      lines.push('');
+      cleanQuestions.forEach((q, idx) => {
+        lines.push(`${idx + 1}. ${q}`);
+      });
+    }
+
+    lines.push('');
+    lines.push(
+      channel === 'email'
+        ? 'Jaise hi yeh confirm ho jaye, main final quote aur plan share kar dunga.\n\nBest regards,'
+        : 'Yeh confirm hote hi main final quote aur timeline share kar dunga.'
+    );
+    return lines.join('\n');
+  }
+
+  // Turn 2+ Smart Follow-Up Regenerator
+  const resolved = (diffSummary?.changes ?? []).filter(
+    (c) => c.status === 'resolved'
+  );
+  const partial = (diffSummary?.changes ?? []).filter(
+    (c) => c.status === 'partial'
+  );
+  const scopeCreep = (diffSummary?.changes ?? []).filter(
+    (c) => c.status === 'scope_creep'
+  );
+  const conflicts = (diffSummary?.changes ?? []).filter(
+    (c) => c.status === 'conflict'
+  );
+
+  const isHinglish = languageTone === 'hinglish';
+  const lines: string[] = [];
+
+  if (channel === 'email') {
+    lines.push(
+      isHinglish
+        ? 'Subject: Quick recap + remaining points before we lock scope'
+        : 'Subject: Quick recap & remaining details before final quote'
+    );
+    lines.push('');
+    lines.push('Hi,');
+    lines.push('');
+    lines.push(
+      isHinglish
+        ? 'Quick update ke liye thanks! Ab tak jo lock hua hai aur jo points baki hain, unka short recap neeche hai:'
+        : 'Thanks for the quick update! Here is a brief recap of what we have locked in and the few points still open:'
+    );
+  } else {
+    lines.push(
+      isHinglish
+        ? 'Thanks for the update! Ab tak ka quick recap:'
+        : 'Thanks for the update! Quick recap of where we stand:'
+    );
+  }
+
+  if (resolved.length > 0) {
+    lines.push('');
+    lines.push(isHinglish ? 'Locked & confirmed:' : 'Confirmed so far:');
+    for (const item of resolved) {
+      const valuePart = item.newValue ? ` — ${item.newValue}` : '';
+      lines.push(`• ${item.title}${valuePart}`);
+    }
+  }
+
+  if (partial.length > 0) {
+    lines.push('');
+    lines.push(
+      isHinglish
+        ? 'Noted (final handoff pending):'
+        : 'Noted (pending final handoff):'
+    );
+    for (const item of partial) {
+      const quotePart = item.evidenceQuote ? ` ("${item.evidenceQuote}")` : '';
+      lines.push(`• ${item.title}${quotePart}`);
+    }
+  }
+
+  if (scopeCreep.length > 0) {
+    lines.push('');
+    lines.push(
+      isHinglish
+        ? 'New add-on note (original quote se alag):'
+        : 'Quick scope note on new additions:'
+    );
+    for (const item of scopeCreep) {
+      const label = item.newValue || item.title.replace(/^Unpriced Scope Addition:\s*/i, '');
+      lines.push(
+        isHinglish
+          ? `• ${label} initial brief mein nahi tha — isko paid add-on mein quote karein ya Phase 2 ke liye rakhein?`
+          : `• ${label} wasn't in our original scope — would you like a separate add-on quote for it, or should we save it for Phase 2?`
+      );
+    }
+  }
+
+  if (conflicts.length > 0) {
+    lines.push('');
+    lines.push(
+      isHinglish
+        ? 'Quick alignment needed:'
+        : 'Quick alignment check:'
+    );
+    for (const item of conflicts) {
+      const shift =
+        item.previousValue && item.newValue
+          ? ` (${item.previousValue} → ${item.newValue})`
+          : '';
+      lines.push(`• ${item.title}${shift} — ${item.detail}`);
+    }
+  }
+
+  // Filter out scope-creep questions that we already explicitly addressed in the scope note block
+  const remainingToAsk = cleanQuestions.filter((qText) => {
+    if (scopeCreep.length === 0) return true;
+    return !scopeCreep.some((sc) => {
+      const label = (sc.newValue || sc.title)
+        .replace(/^Unpriced Scope Addition:\s*/i, '')
+        .split('/')[0]
+        .trim()
+        .toLowerCase();
+      return label.length >= 4 && qText.toLowerCase().includes(label);
+    });
+  });
+
+  if (remainingToAsk.length > 0) {
+    lines.push('');
+    lines.push(
+      isHinglish
+        ? 'Bas yeh points aur confirm kar dijiye:'
+        : 'Just these remaining points to confirm:'
+    );
+    remainingToAsk.forEach((q, idx) => {
+      lines.push(`${idx + 1}. ${q}`);
+    });
+  }
+
+  lines.push('');
+  if (remainingToAsk.length === 0 && scopeCreep.length === 0 && conflicts.length === 0) {
+    lines.push(
+      isHinglish
+        ? 'Sab clear hai — main final quote aur kickoff plan share karta hoon!'
+        : 'Everything looks clear — I will send over the final quote and kickoff plan next.'
+    );
+  } else {
+    lines.push(
+      isHinglish
+        ? 'Yeh confirm hote hi main final quote aur timeline lock kar dunga.'
+        : 'Once you confirm these, I can lock the final quote and start date.'
+    );
+  }
+
+  if (channel === 'email') {
+    lines.push('');
+    lines.push('Best regards,');
+  }
+
+  return lines.join('\n');
+}
+
 export default function ClientQuestions({
   questions,
   presetId,
+  diffSummary,
+  turnNumber,
   includeSetupContent,
   includeDesignRefs,
   excludedQuestionIds,
@@ -80,7 +288,10 @@ export default function ClientQuestions({
   onAddQuestion,
   onSpotlightClauses,
 }: ClientQuestionsProps) {
-  const [tone, setTone] = useState<MessageTone>('whatsapp');
+  const [channel, setChannel] = useState<MessageChannel>('whatsapp');
+  const [languageTone, setLanguageTone] =
+    useState<ReplyLanguageTone>('english');
+  const [showResolvedQuestions, setShowResolvedQuestions] = useState(false);
   const [copied, setCopied] = useState(false);
   const copyTimerRef = useRef<number | null>(null);
 
@@ -104,22 +315,29 @@ export default function ClientQuestions({
     [excludedQuestionIds]
   );
 
-  const sortedQuestions = useMemo(
+  const openQuestions = useMemo(
     () =>
-      [...questions].sort(
-        (a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]
-      ),
+      questions
+        .filter((q) => q.resolutionStatus !== 'resolved')
+        .sort(
+          (a, b) => PRIORITY_ORDER[a.priority] - PRIORITY_ORDER[b.priority]
+        ),
+    [questions]
+  );
+
+  const resolvedQuestions = useMemo(
+    () => questions.filter((q) => q.resolutionStatus === 'resolved'),
     [questions]
   );
 
   const p2Count = useMemo(
-    () => questions.filter((q) => q.priority === 'P2').length,
-    [questions]
+    () => openQuestions.filter((q) => q.priority === 'P2').length,
+    [openQuestions]
   );
 
   const p3Count = useMemo(
-    () => questions.filter((q) => q.priority === 'P3').length,
-    [questions]
+    () => openQuestions.filter((q) => q.priority === 'P3').length,
+    [openQuestions]
   );
 
   const isPriorityGroupActive = (priority: QuestionPriority) => {
@@ -130,29 +348,44 @@ export default function ClientQuestions({
 
   const includedQuestions = useMemo(
     () =>
-      sortedQuestions.filter(
+      openQuestions.filter(
         (q) =>
           (q.priority === 'P1' ||
             (q.priority === 'P2' && includeSetupContent) ||
             (q.priority === 'P3' && includeDesignRefs)) &&
           !excludedSet.has(q.id)
       ),
-    [sortedQuestions, includeSetupContent, includeDesignRefs, excludedSet]
+    [openQuestions, includeSetupContent, includeDesignRefs, excludedSet]
   );
 
-  const formattedMessage = useMemo(() => {
-    return tone === 'whatsapp'
-      ? formatQuestionsForWhatsApp(includedQuestions, presetId)
-      : formatQuestionsForEmail(includedQuestions, presetId);
-  }, [tone, includedQuestions, presetId]);
+  const formattedMessage = useMemo(
+    () =>
+      buildSmartFollowUpMessage({
+        channel,
+        languageTone,
+        openQuestions: includedQuestions,
+        presetId,
+        diffSummary,
+      }),
+    [channel, languageTone, includedQuestions, presetId, diffSummary]
+  );
 
-  const handleSelectTone = (nextTone: MessageTone) => {
-    setTone(nextTone);
+  const clearCopyState = () => {
     setCopied(false);
     if (copyTimerRef.current !== null) {
       window.clearTimeout(copyTimerRef.current);
       copyTimerRef.current = null;
     }
+  };
+
+  const handleSelectChannel = (nextChannel: MessageChannel) => {
+    setChannel(nextChannel);
+    clearCopyState();
+  };
+
+  const handleSelectLanguageTone = (nextTone: ReplyLanguageTone) => {
+    setLanguageTone(nextTone);
+    clearCopyState();
   };
 
   const handleCopyMessage = async () => {
@@ -198,42 +431,76 @@ export default function ClientQuestions({
         aria-label="Ready-to-send client reply"
         className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white dark:border-zinc-800/80 dark:bg-zinc-900"
       >
-        <div className="flex flex-wrap items-center justify-between gap-3 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
-          {/* Segmented Tone Switcher */}
-          <div
-            role="group"
-            aria-label="Reply channel"
-            className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-800"
-          >
-            <button
-              type="button"
-              onClick={() => handleSelectTone('whatsapp')}
-              aria-pressed={tone === 'whatsapp'}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
-                tone === 'whatsapp'
-                  ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
-                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
-              }`}
+        <div className="flex flex-wrap items-center justify-between gap-2.5 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
+          <div className="flex flex-wrap items-center gap-2">
+            {/* Segmented Channel Switcher */}
+            <div
+              role="group"
+              aria-label="Reply channel"
+              className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-800"
             >
-              <MessageCircle
-                className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
-                aria-hidden="true"
-              />
-              <span>WhatsApp</span>
-            </button>
-            <button
-              type="button"
-              onClick={() => handleSelectTone('email')}
-              aria-pressed={tone === 'email'}
-              className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
-                tone === 'email'
-                  ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
-                  : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
-              }`}
+              <button
+                type="button"
+                onClick={() => handleSelectChannel('whatsapp')}
+                aria-pressed={channel === 'whatsapp'}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                  channel === 'whatsapp'
+                    ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                }`}
+              >
+                <MessageCircle
+                  className="h-3.5 w-3.5 text-emerald-600 dark:text-emerald-400"
+                  aria-hidden="true"
+                />
+                <span>WhatsApp</span>
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectChannel('email')}
+                aria-pressed={channel === 'email'}
+                className={`inline-flex items-center gap-1.5 rounded-md px-3 py-1 text-xs font-medium transition ${
+                  channel === 'email'
+                    ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                }`}
+              >
+                <Mail className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>Email</span>
+              </button>
+            </div>
+
+            {/* Crisp English / Friendly Hinglish Tone Toggle */}
+            <div
+              role="group"
+              aria-label="Reply language tone"
+              className="inline-flex rounded-lg bg-zinc-100 p-0.5 dark:bg-zinc-800"
             >
-              <Mail className="h-3.5 w-3.5" aria-hidden="true" />
-              <span>Email</span>
-            </button>
+              <button
+                type="button"
+                onClick={() => handleSelectLanguageTone('english')}
+                aria-pressed={languageTone === 'english'}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  languageTone === 'english'
+                    ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                }`}
+              >
+                Crisp English
+              </button>
+              <button
+                type="button"
+                onClick={() => handleSelectLanguageTone('hinglish')}
+                aria-pressed={languageTone === 'hinglish'}
+                className={`rounded-md px-2.5 py-1 text-xs font-medium transition ${
+                  languageTone === 'hinglish'
+                    ? 'bg-white text-zinc-900 shadow-xs dark:bg-zinc-900 dark:text-zinc-100'
+                    : 'text-zinc-500 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                }`}
+              >
+                Friendly Hinglish
+              </button>
+            </div>
           </div>
 
           {/* Primary Copy CTA */}
@@ -254,12 +521,22 @@ export default function ClientQuestions({
               <>
                 <Copy className="h-3.5 w-3.5" aria-hidden="true" />
                 <span>
-                  Copy {tone === 'whatsapp' ? 'WhatsApp reply' : 'Email'}
+                  Copy {channel === 'whatsapp' ? 'WhatsApp reply' : 'Email'}
                 </span>
               </>
             )}
           </button>
         </div>
+
+        {/* Turn 2+ Smart Follow-Up Strip */}
+        {diffSummary && (turnNumber ?? 1) > 1 && (
+          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-emerald-100 bg-emerald-50/50 px-5 py-2 text-xs text-emerald-900 dark:border-emerald-950/60 dark:bg-emerald-950/20 dark:text-emerald-200">
+            <span>
+              Smart Turn {turnNumber} follow-up: confirms locked decisions,
+              flags unpriced additions, and asks only open blockers.
+            </span>
+          </div>
+        )}
 
         {/* Priority-Labeled Optional Group Toggles (Default OFF to keep first reply short) */}
         <div className="flex flex-wrap items-center gap-2 border-b border-zinc-100 bg-zinc-50/60 px-5 py-2.5 dark:border-zinc-800/80 dark:bg-zinc-950/40">
@@ -360,7 +637,7 @@ export default function ClientQuestions({
         </div>
       </section>
 
-      {/* 2. Editable & Toggleable Questions List */}
+      {/* 2. Editable & Toggleable Open Questions List (+ Collapsible Resolved Questions) */}
       <section
         aria-label="Questions included in reply"
         className="overflow-hidden rounded-2xl border border-zinc-200/80 bg-white dark:border-zinc-800/80 dark:bg-zinc-900"
@@ -368,10 +645,10 @@ export default function ClientQuestions({
         <div className="flex items-center justify-between gap-2 border-b border-zinc-100 px-5 py-3.5 dark:border-zinc-800/80">
           <div className="flex items-center gap-2">
             <h3 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
-              Questions included
+              Open questions
             </h3>
             <span className="font-mono text-xs tabular-nums text-zinc-400 dark:text-zinc-500">
-              {includedQuestions.length} of {questions.length}
+              {includedQuestions.length} of {openQuestions.length}
             </span>
           </div>
           <span className="hidden text-xs text-zinc-400 sm:inline dark:text-zinc-500">
@@ -379,13 +656,13 @@ export default function ClientQuestions({
           </span>
         </div>
 
-        {sortedQuestions.length === 0 ? (
+        {openQuestions.length === 0 ? (
           <p className="px-5 py-6 text-center text-[13px] text-zinc-500 dark:text-zinc-400">
             No open questions right now. Add your own below if needed.
           </p>
         ) : (
           <ul className="divide-y divide-zinc-100 dark:divide-zinc-800/80">
-            {sortedQuestions.map((q) => {
+            {openQuestions.map((q) => {
               const isEditing = editingId === q.id;
               const isGroupOn = isPriorityGroupActive(q.priority);
               const isIncluded = isGroupOn && !excludedSet.has(q.id);
@@ -507,12 +784,32 @@ export default function ClientQuestions({
                           <span>{meta.label}</span>
                         </button>
 
+                        {q.resolutionStatus === 'scope_creep' && (
+                          <span className="rounded-md bg-rose-50 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:bg-rose-950/60 dark:text-rose-300">
+                            Unpriced scope add-on
+                          </span>
+                        )}
+
+                        {q.resolutionStatus === 'partial' && (
+                          <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                            Promised later — still open
+                          </span>
+                        )}
+
                         {!isGroupOn && (
                           <span className="text-[11px] text-zinc-400 dark:text-zinc-500">
                             Off by default — check or toggle above to include
                           </span>
                         )}
                       </div>
+
+                      {q.evidenceQuote &&
+                        (q.resolutionStatus === 'partial' ||
+                          q.resolutionStatus === 'scope_creep') && (
+                          <p className="mt-1.5 text-xs italic text-zinc-500 dark:text-zinc-400">
+                            Client wrote: &ldquo;{q.evidenceQuote}&rdquo;
+                          </p>
+                        )}
                     </div>
 
                     {/* Hover-Revealed Actions */}
@@ -554,6 +851,60 @@ export default function ClientQuestions({
               );
             })}
           </ul>
+        )}
+
+        {/* Collapsible Resolved Questions (Turn 2+) */}
+        {resolvedQuestions.length > 0 && (
+          <div className="border-t border-zinc-100 dark:border-zinc-800/80">
+            <button
+              type="button"
+              onClick={() => setShowResolvedQuestions((prev) => !prev)}
+              aria-expanded={showResolvedQuestions}
+              className="flex w-full items-center justify-between px-5 py-3 text-left text-xs font-medium text-emerald-700 transition hover:bg-emerald-50/50 dark:text-emerald-400 dark:hover:bg-emerald-950/20"
+            >
+              <span className="inline-flex items-center gap-1.5">
+                {showResolvedQuestions ? (
+                  <ChevronDown className="h-3.5 w-3.5" aria-hidden="true" />
+                ) : (
+                  <ChevronRight className="h-3.5 w-3.5" aria-hidden="true" />
+                )}
+                <CheckCircle2 className="h-3.5 w-3.5" aria-hidden="true" />
+                <span>
+                  {resolvedQuestions.length}{' '}
+                  {resolvedQuestions.length === 1
+                    ? 'question answered by client'
+                    : 'questions answered by client'}
+                </span>
+              </span>
+              <span className="text-[11px] opacity-70">
+                {showResolvedQuestions ? 'Hide' : 'Show'}
+              </span>
+            </button>
+
+            {showResolvedQuestions && (
+              <ul className="divide-y divide-zinc-100 border-t border-zinc-100 bg-emerald-50/25 px-5 dark:divide-zinc-800/80 dark:border-zinc-800/80 dark:bg-emerald-950/10">
+                {resolvedQuestions.map((q) => (
+                  <li key={q.id} className="py-3">
+                    <div className="flex items-start justify-between gap-2">
+                      <p className="text-xs text-zinc-500 line-through dark:text-zinc-400">
+                        {sanitizeClientQuestionText(q.question) || q.question}
+                      </p>
+                      {q.resolvedInTurn && (
+                        <span className="shrink-0 rounded-md bg-emerald-100/80 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-800 dark:bg-emerald-950 dark:text-emerald-300">
+                          Turn {q.resolvedInTurn}
+                        </span>
+                      )}
+                    </div>
+                    {q.evidenceQuote && (
+                      <p className="mt-1 text-xs italic text-emerald-800 dark:text-emerald-300">
+                        &ldquo;{q.evidenceQuote}&rdquo;
+                      </p>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
         )}
 
         {/* Quick Inline Add Row */}

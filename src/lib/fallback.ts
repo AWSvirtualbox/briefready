@@ -1,3 +1,4 @@
+import { computeTurnMerge } from './diffEngine';
 import {
   applyGuardrails,
   RawDeliverableInput,
@@ -310,6 +311,55 @@ export function runOfflineFallback(
         (mode === 'mock'
           ? 'Running in local MOCK_AI mode (zero API credits used).'
           : 'Live AI was unavailable or rate-limited; deterministic offline audit completed with zero assumptions.'),
+      analyzedAt: new Date().toISOString(),
+    },
+  };
+}
+
+export interface OfflineMergeFallbackOptions {
+  mode?: 'offline_fallback' | 'mock';
+  warning?: string;
+  startedAt?: number;
+  turnNumber?: number;
+  customPillars?: PresetPillarRule[];
+}
+
+/**
+ * Deterministic Offline Fallback & Local Mock Multi-Turn Merger.
+ * Reconciles a Turn 2+ client reply against the previous audit in < 5ms
+ * with zero LLM calls, strict verbatim quote anchoring, Hinglish partial-promise
+ * guards, conflict checks, and unpriced scope-creep detection.
+ */
+export function runOfflineMergeFallback(
+  previousAudit: BriefAnalysisResult,
+  clientReply: string,
+  options?: OfflineMergeFallbackOptions
+): BriefAnalysisResult {
+  const startedAt = options?.startedAt ?? Date.now();
+  const mode = options?.mode ?? 'offline_fallback';
+
+  const { mergedResult } = computeTurnMerge({
+    previousAudit,
+    clientReply,
+    turnNumber: options?.turnNumber,
+    customPillars: options?.customPillars,
+  });
+
+  return {
+    ...mergedResult,
+    meta: {
+      ...mergedResult.meta,
+      mode,
+      modelUsed:
+        mode === 'mock'
+          ? 'deterministic-mock-merge-v1'
+          : 'deterministic-offline-merge',
+      latencyMs: Math.max(1, Date.now() - startedAt),
+      warning:
+        options?.warning ??
+        (mode === 'mock'
+          ? 'Running in local MOCK_AI mode (zero API credits used).'
+          : 'Live AI was unavailable or rate-limited; deterministic offline merge completed with verbatim quotes.'),
       analyzedAt: new Date().toISOString(),
     },
   };

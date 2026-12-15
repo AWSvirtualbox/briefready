@@ -1,6 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
-import { runOfflineFallback } from '@/lib/fallback';
-import { runDualPassGeminiAnalysis } from '@/lib/gemini';
+import { runOfflineFallback, runOfflineMergeFallback } from '@/lib/fallback';
+import { runDualPassGeminiAnalysis, runGeminiTurnMerge } from '@/lib/gemini';
 import { analyzeHinglishBrief, mergeVagueHits } from '@/lib/hinglish';
 import { PROJECT_PRESETS, sanitizeCustomPillars } from '@/lib/presets';
 import {
@@ -9,7 +9,7 @@ import {
   scanVagueTerms,
   tokenizeClauses,
 } from '@/lib/tokenizer';
-import { type PresetId } from '@/lib/types';
+import { type BriefAnalysisResult, type PresetId } from '@/lib/types';
 
 export const maxDuration = 60;
 
@@ -56,6 +56,20 @@ function resolvePresetId(candidate: unknown): PresetId {
     return candidate as PresetId;
   }
   return 'general';
+}
+
+function isValidPreviousAudit(value: unknown): value is BriefAnalysisResult {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+  const rec = value as Record<string, unknown>;
+  return (
+    typeof rec.rawInput === 'string' &&
+    rec.rawInput.trim().length > 0 &&
+    Array.isArray(rec.clauses) &&
+    Array.isArray(rec.requirements) &&
+    Array.isArray(rec.missingDecisions) &&
+    Array.isArray(rec.questions) &&
+    Boolean(rec.clarity && typeof rec.clarity === 'object')
+  );
 }
 
 function buildModelCandidates(): string[] {
@@ -180,6 +194,148 @@ export async function POST(request: NextRequest) {
       : undefined
   );
 
+  // --- TURN 2+ CLIENT-REPLY MERGE PATH ---
+  const hasPreviousAuditField =
+    body && typeof body === 'object' && 'previousAudit' in body
+      ? (body as { previousAudit: unknown }).previousAudit !== undefined &&
+        (body as { previousAudit: unknown }).previousAudit !== null
+      : false;
+
+  if (hasPreviousAuditField) {
+    const rawPrev = (body as { previousAudit: unknown }).previousAudit;
+    if (!isValidPreviousAudit(rawPrev)) {
+      return NextResponse.json(
+        { error: 'Invalid previousAudit payload for multi-turn merge.' },
+        { status: 400 }
+      );
+    }
+
+    const requestedTurn =
+      body &&
+      typeof body === 'object' &&
+      'turnNumber' in body &&
+      typeof (body as { turnNumber: unknown }).turnNumber === 'number'
+        ? Math.floor((body as { turnNumber: number }).turnNumber)
+        : undefined;
+
+    const effectiveCustomPillars =
+      customPillars ?? sanitizeCustomPillars(rawPrev.activePillars);
+
+    const safePreviousAudit: BriefAnalysisResult = {
+      ...rawPrev,
+      presetId: resolvePresetId(
+        body && typeof body === 'object' && 'presetId' in body
+          ? (body as { presetId: unknown }).presetId
+          : rawPrev.presetId
+      ),
+      deliverables: Array.isArray(rawPrev.deliverables)
+        ? rawPrev.deliverables
+        : [],
+      vagueHits: Array.isArray(rawPrev.vagueHits) ? rawPrev.vagueHits : [],
+      auditLog: Array.isArray(rawPrev.auditLog) ? rawPrev.auditLog : [],
+    };
+
+    if (process.env.MOCK_AI === 'true') {
+      const mockMerged = runOfflineMergeFallback(
+        safePreviousAudit,
+        normalizedInput,
+        {
+          mode: 'mock',
+          startedAt,
+          turnNumber: requestedTurn,
+          customPillars: effectiveCustomPillars,
+        }
+      );
+      return NextResponse.json(mockMerged, { status: 200 });
+    }
+
+    const apiKey = process.env.GEMINI_API_KEY?.trim();
+    const hasRealKey =
+      Boolean(apiKey) &&
+      apiKey !== 'your_gemini_api_key_here' &&
+      apiKey !== 'paste_your_real_google_ai_studio_key_here';
+
+    if (!hasRealKey) {
+      const fallbackMerged = runOfflineMergeFallback(
+        safePreviousAudit,
+        normalizedInput,
+        {
+          mode: 'offline_fallback',
+          warning:
+            'GEMINI_API_KEY is not configured; ran deterministic offline merge.',
+          startedAt,
+          turnNumber: requestedTurn,
+          customPillars: effectiveCustomPillars,
+        }
+      );
+      return NextResponse.json(fallbackMerged, { status: 200 });
+    }
+
+    const candidates = buildModelCandidates();
+    let liveMerged: BriefAnalysisResult | null = null;
+    let lastReason = 'upstream model error';
+
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const model = candidates[i];
+        if (i > 0 && Date.now() - startedAt > MAX_CASCADE_BUDGET_MS) {
+          lastReason = 'live AI latency budget exceeded';
+          break;
+        }
+
+        try {
+          liveMerged = await runGeminiTurnMerge({
+            previousAudit: safePreviousAudit,
+            clientReply: normalizedInput,
+            turnNumber: requestedTurn,
+            customPillars: effectiveCustomPillars,
+            startedAt,
+            model,
+          });
+          break;
+        } catch (err) {
+          const { retryable, cleanReason } = classifyGeminiError(err);
+          lastReason = cleanReason;
+          if (retryable && i < candidates.length - 1) {
+            console.warn(
+              `[BriefReady /api/analyze merge] ${model} failed (${cleanReason}), trying ${candidates[i + 1]}...`
+            );
+            continue;
+          }
+          throw err;
+        }
+      }
+
+      if (!liveMerged) {
+        throw new Error(lastReason);
+      }
+
+      return NextResponse.json(liveMerged, { status: 200 });
+    } catch (err) {
+      const { cleanReason } = classifyGeminiError(err);
+      const finalReason =
+        lastReason !== 'upstream model error' ? lastReason : cleanReason;
+      console.error(
+        '[BriefReady /api/analyze merge] Falling back to offline merge:',
+        finalReason
+      );
+
+      const fallbackMerged = runOfflineMergeFallback(
+        safePreviousAudit,
+        normalizedInput,
+        {
+          mode: 'offline_fallback',
+          warning: `Live AI temporarily unavailable (${finalReason}). Completed via deterministic offline merge.`,
+          startedAt,
+          turnNumber: requestedTurn,
+          customPillars: effectiveCustomPillars,
+        }
+      );
+      return NextResponse.json(fallbackMerged, { status: 200 });
+    }
+  }
+
+  // --- TURN 1 INITIAL ANALYSIS PATH ---
   // Zero-credit local UI development switch
   if (process.env.MOCK_AI === 'true') {
     const mockResult = runOfflineFallback(normalizedInput, presetId, {
@@ -274,7 +430,6 @@ export async function POST(request: NextRequest) {
       warning: `Live AI temporarily unavailable (${finalReason}). Completed via deterministic offline guardrail.`,
       startedAt,
       customPillars,
-      
     });
     return NextResponse.json(fallbackResult, { status: 200 });
   }

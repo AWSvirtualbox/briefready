@@ -13,6 +13,7 @@ import {
   Undo2,
   X,
 } from 'lucide-react';
+import type { HighlightTone } from '@/components/SourcePane';
 import { copyToClipboard, formatConfirmedScopeAsList } from '@/lib/exporter';
 import {
   detectComplexitySignals,
@@ -23,7 +24,6 @@ import type {
   MissingDecision,
   QuestionPriority,
 } from '@/lib/types';
-import type { HighlightTone } from '@/components/SourcePane';
 
 interface BucketSectionProps {
   requirements: ExtractedRequirement[];
@@ -147,15 +147,33 @@ export default function BucketSection({
     return (
       <div key={decision.id} className="px-5 py-3.5">
         <div className="flex flex-wrap items-center justify-between gap-2">
-          <h4 className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
-            {decision.label}
-          </h4>
+          <div className="flex flex-wrap items-center gap-2">
+            <h4 className="text-sm font-medium text-zinc-900 dark:text-zinc-100">
+              {decision.label}
+            </h4>
+            {decision.resolutionStatus === 'partial' && !decision.isResolved && (
+              <span className="rounded-md bg-amber-50 px-1.5 py-0.5 text-[10px] font-semibold text-amber-700 dark:bg-amber-950/60 dark:text-amber-300">
+                Promised later
+              </span>
+            )}
+            {decision.isResolved && decision.resolvedInTurn && (
+              <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                Turn {decision.resolvedInTurn}
+              </span>
+            )}
+          </div>
           {!decision.isResolved && <PriorityDot priority={decision.priority} />}
         </div>
 
         <p className="mt-1 text-[13px] leading-relaxed text-zinc-500 dark:text-zinc-400">
           {decision.reason}
         </p>
+
+        {decision.evidenceQuote && !isEditing && (
+          <p className="mt-1.5 text-xs italic text-zinc-500 dark:text-zinc-400">
+            Client wrote: &ldquo;{decision.evidenceQuote}&rdquo;
+          </p>
+        )}
 
         <div className="mt-2.5">
           {isEditing ? (
@@ -373,9 +391,21 @@ export default function BucketSection({
                   }`}
                 >
                   <div className="flex items-start justify-between gap-3">
-                    <p className="text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
-                      {req.statement}
-                    </p>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <p className="text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
+                        {req.statement}
+                      </p>
+                      {req.isScopeCreep && (
+                        <span className="rounded-md bg-rose-100 px-1.5 py-0.5 text-[10px] font-semibold text-rose-700 dark:bg-rose-950 dark:text-rose-300">
+                          Scope creep
+                        </span>
+                      )}
+                      {(req.addedInTurn ?? 1) > 1 && !req.isScopeCreep && (
+                        <span className="rounded-md bg-zinc-100 px-1.5 py-0.5 font-mono text-[10px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          Turn {req.addedInTurn}
+                        </span>
+                      )}
+                    </div>
 
                     <div className="flex shrink-0 items-center gap-1">
                       {canUndo && onUndoTriage && (
@@ -410,7 +440,13 @@ export default function BucketSection({
                   </div>
 
                   {req.risk_note && (
-                    <p className="mt-1.5 border-l-2 border-amber-400/70 pl-2.5 text-[13px] leading-relaxed text-zinc-600 dark:border-amber-500/60 dark:text-zinc-400">
+                    <p
+                      className={`mt-1.5 border-l-2 pl-2.5 text-[13px] leading-relaxed text-zinc-600 dark:text-zinc-400 ${
+                        req.isScopeCreep
+                          ? 'border-rose-400/80 dark:border-rose-500/60'
+                          : 'border-amber-400/70 dark:border-amber-500/60'
+                      }`}
+                    >
                       {req.risk_note}
                     </p>
                   )}
@@ -505,9 +541,16 @@ export default function BucketSection({
                 >
                   <div className="flex items-start justify-between gap-3">
                     <div className="min-w-0 flex-1">
-                      <p className="text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
-                        {req.statement}
-                      </p>
+                      <div className="flex flex-wrap items-center gap-2">
+                        <p className="text-sm font-medium leading-snug text-zinc-900 dark:text-zinc-100">
+                          {req.statement}
+                        </p>
+                        {(req.addedInTurn ?? 1) > 1 && (
+                          <span className="rounded-md bg-emerald-50 px-1.5 py-0.5 font-mono text-[10px] font-medium text-emerald-700 dark:bg-emerald-950/60 dark:text-emerald-300">
+                            Turn {req.addedInTurn}
+                          </span>
+                        )}
+                      </div>
 
                       {complexitySignals.length > 0 && (
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">

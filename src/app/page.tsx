@@ -1,7 +1,18 @@
 'use client';
 
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { History, RefreshCw, Undo2 } from 'lucide-react';
+import {
+  AlertTriangle,
+  CopyPlus,
+  Eye,
+  FileText,
+  History,
+  Link2Off,
+  RefreshCw,
+  ShieldCheck,
+  Undo2,
+  X,
+} from 'lucide-react';
 import AuditInspectorModal from '@/components/AuditInspectorModal';
 import BucketSection from '@/components/BucketSection';
 import ClientQuestions from '@/components/ClientQuestions';
@@ -12,6 +23,9 @@ import InputComposer, {
   ClientReplyComposer,
 } from '@/components/InputComposer';
 import PresetEditorModal from '@/components/PresetEditorModal';
+import PrintableBriefSheet, {
+  deriveProjectTitle,
+} from '@/components/PrintableBriefSheet';
 import ProjectTypeMenu from '@/components/ProjectTypeMenu';
 import SourcePane, { type HighlightTone } from '@/components/SourcePane';
 import {
@@ -35,6 +49,15 @@ import {
   savePresetPillars,
   type StoredPresetRubrics,
 } from '@/lib/presetStore';
+import {
+  decodeBriefFromHash,
+  encodeBriefForShare,
+  hasShareHash,
+  type DecodedSharedBrief,
+  type ShareDecodeError,
+  type ShareEncodeResult,
+  type ShareMode,
+} from '@/lib/shareCodec';
 import type {
   AuditTurn,
   BriefAnalysisResult,
@@ -86,14 +109,26 @@ function isValidPresetId(value: unknown): value is PresetId {
   );
 }
 
+function clearUrlShareHash() {
+  if (typeof window === 'undefined') return;
+  const cleanUrl = `${window.location.pathname}${window.location.search}`;
+  window.history.replaceState(null, '', cleanUrl);
+}
+
 function getReadinessCopy(
   score: number,
   pendingCalls: number,
   unresolvedMissing: number,
-  unclearCount: number
+  unclearCount: number,
+  clientSafeView = false
 ) {
-  const verdict =
-    score >= 80
+  const verdict = clientSafeView
+    ? score >= 80
+      ? 'Scope aligned'
+      : score >= 50
+        ? 'Almost aligned'
+        : 'Details still needed'
+    : score >= 80
       ? 'Ready to quote'
       : score >= 50
         ? 'Almost ready'
@@ -137,8 +172,12 @@ function getReadinessCopy(
 
   const summary =
     parts.length === 0
-      ? 'Core scope is clear — ready to send your quote.'
-      : `${parts.join(' · ')} before quoting.`;
+      ? clientSafeView
+        ? 'Core scope details are aligned.'
+        : 'Core scope is clear — ready to send your quote.'
+      : clientSafeView
+        ? `${parts.join(' · ')} to confirm.`
+        : `${parts.join(' · ')} before quoting.`;
 
   return { verdict, tone, summary };
 }
@@ -175,6 +214,12 @@ export default function HomePage() {
   const [includeDesignRefs, setIncludeDesignRefs] = useState(false);
   const [excludedQuestionIds, setExcludedQuestionIds] = useState<string[]>([]);
 
+  // Zero-backend shared snapshot state (hydrated from window.location.hash #b=...)
+  const [sharedSnapshot, setSharedSnapshot] =
+    useState<DecodedSharedBrief | null>(null);
+  const [shareDecodeError, setShareDecodeError] =
+    useState<ShareDecodeError | null>(null);
+
   // Active turn & derived result
   const safeActiveTurnIndex =
     turns.length > 0
@@ -185,6 +230,10 @@ export default function HomePage() {
   const isViewingHistoricalTurn =
     turns.length > 1 && safeActiveTurnIndex < turns.length - 1;
 
+  const isReadOnlySnapshot = Boolean(sharedSnapshot);
+  const isClientSafeSnapshot = sharedSnapshot?.mode === 'client_safe';
+  const displayResult = sharedSnapshot ? sharedSnapshot.result : result;
+
   // Refs to prevent stale closures & hydration race conditions
   const rawInputRef = useRef('');
   const presetIdRef = useRef<PresetId>(DEFAULT_PRESET_ID);
@@ -193,6 +242,10 @@ export default function HomePage() {
   const hasUserEditedRef = useRef(false);
   const analysisRequestIdRef = useRef(0);
   const toastTimerRef = useRef<number | null>(null);
+
+  // Print title restoration refs
+  const originalTitleRef = useRef<string | null>(null);
+  const afterPrintHandlerRef = useRef<(() => void) | null>(null);
 
   useEffect(() => {
     turnsRef.current = turns;
@@ -229,6 +282,14 @@ export default function HomePage() {
       if (toastTimerRef.current !== null) {
         window.clearTimeout(toastTimerRef.current);
       }
+      if (afterPrintHandlerRef.current) {
+        window.removeEventListener('afterprint', afterPrintHandlerRef.current);
+        afterPrintHandlerRef.current = null;
+      }
+      if (originalTitleRef.current !== null) {
+        document.title = originalTitleRef.current;
+        originalTitleRef.current = null;
+      }
     };
   }, []);
 
@@ -245,7 +306,7 @@ export default function HomePage() {
     });
   };
 
-  // Hydrate workspace + custom preset rubrics from localStorage on mount
+  // Hydrate workspace + custom preset rubrics from localStorage + #b=... snapshot on mount
   useEffect(() => {
     const timer = window.setTimeout(() => {
       try {
@@ -253,126 +314,143 @@ export default function HomePage() {
         presetStoreRef.current = loadedPresets;
         setPresetStore(loadedPresets);
 
-        if (hasUserEditedRef.current) return;
-        const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
-        if (stored) {
-          const parsed = JSON.parse(stored) as Partial<PersistedWorkspaceState>;
-          if (parsed.version === 1) {
-            const hydratedRawInput =
-              typeof parsed.rawInput === 'string' ? parsed.rawInput : '';
-            const savedResult = parsed.result ?? null;
-            const savedTurns = Array.isArray(parsed.turns)
-              ? parsed.turns.filter(
-                  (t): t is AuditTurn =>
-                    Boolean(t) &&
-                    typeof t.turnNumber === 'number' &&
-                    Boolean(t.result && typeof t.result.rawInput === 'string')
-                )
-              : [];
+        if (!hasUserEditedRef.current) {
+          const stored = window.localStorage.getItem(WORKSPACE_STORAGE_KEY);
+          if (stored) {
+            const parsed = JSON.parse(
+              stored
+            ) as Partial<PersistedWorkspaceState>;
+            if (parsed.version === 1) {
+              const hydratedRawInput =
+                typeof parsed.rawInput === 'string' ? parsed.rawInput : '';
+              const savedResult = parsed.result ?? null;
+              const savedTurns = Array.isArray(parsed.turns)
+                ? parsed.turns.filter(
+                    (t): t is AuditTurn =>
+                      Boolean(t) &&
+                      typeof t.turnNumber === 'number' &&
+                      Boolean(t.result && typeof t.result.rawInput === 'string')
+                  )
+                : [];
 
-            const latestSavedResult =
-              savedTurns.length > 0
-                ? savedTurns[savedTurns.length - 1].result
-                : savedResult;
+              const latestSavedResult =
+                savedTurns.length > 0
+                  ? savedTurns[savedTurns.length - 1].result
+                  : savedResult;
 
-            const savedResultPresetId =
-              latestSavedResult && isValidPresetId(latestSavedResult.presetId)
-                ? latestSavedResult.presetId
+              const savedResultPresetId =
+                latestSavedResult && isValidPresetId(latestSavedResult.presetId)
+                  ? latestSavedResult.presetId
+                  : null;
+              const savedDraftPresetId = isValidPresetId(parsed.presetId)
+                ? parsed.presetId
                 : null;
-            const savedDraftPresetId = isValidPresetId(parsed.presetId)
-              ? parsed.presetId
-              : null;
 
-            const hydratedPresetId: PresetId =
-              savedResultPresetId ?? savedDraftPresetId ?? DEFAULT_PRESET_ID;
+              const hydratedPresetId: PresetId =
+                savedResultPresetId ?? savedDraftPresetId ?? DEFAULT_PRESET_ID;
 
-            rawInputRef.current = hydratedRawInput;
-            presetIdRef.current = hydratedPresetId;
+              rawInputRef.current = hydratedRawInput;
+              presetIdRef.current = hydratedPresetId;
 
-            if (typeof parsed.rawInput === 'string') {
-              setRawInput(hydratedRawInput);
-            }
-            setPresetId(hydratedPresetId);
-            if (typeof parsed.isManualPreset === 'boolean') {
-              setIsManualPreset(parsed.isManualPreset);
-            }
+              if (typeof parsed.rawInput === 'string') {
+                setRawInput(hydratedRawInput);
+              }
+              setPresetId(hydratedPresetId);
+              if (typeof parsed.isManualPreset === 'boolean') {
+                setIsManualPreset(parsed.isManualPreset);
+              }
 
-            if (savedTurns.length > 0) {
-              const normalizedTurns: AuditTurn[] = savedTurns.map((t) => ({
-                ...t,
-                result: {
-                  ...t.result,
-                  presetId: isValidPresetId(t.result.presetId)
-                    ? t.result.presetId
-                    : hydratedPresetId,
-                  deliverables: Array.isArray(t.result.deliverables)
-                    ? t.result.deliverables
-                    : [],
-                },
-              }));
-              const hydratedIdx =
-                typeof parsed.activeTurnIndex === 'number'
-                  ? Math.max(
-                      0,
-                      Math.min(
-                        parsed.activeTurnIndex,
-                        normalizedTurns.length - 1
-                      )
-                    )
-                  : normalizedTurns.length - 1;
-              turnsRef.current = normalizedTurns;
-              setTurns(normalizedTurns);
-              setActiveTurnIndex(hydratedIdx);
-            } else if (savedResult) {
-              const hydratedSingle: BriefAnalysisResult = {
-                ...savedResult,
-                presetId: hydratedPresetId,
-                deliverables: Array.isArray(savedResult.deliverables)
-                  ? savedResult.deliverables
-                  : [],
-              };
-              const initialTurn: AuditTurn = {
-                turnNumber: hydratedSingle.turnNumber ?? 1,
-                rawInput: hydratedSingle.clientReply ?? hydratedSingle.rawInput,
-                result: hydratedSingle,
-                diff: hydratedSingle.diffSummary,
-                createdAt: hydratedSingle.meta?.analyzedAt ?? '',
-              };
-              turnsRef.current = [initialTurn];
-              setTurns([initialTurn]);
-              setActiveTurnIndex(0);
-            }
-
-            if (Array.isArray(parsed.triageUndoStack)) {
-              const safeStack: TriageUndoRecord[] = parsed.triageUndoStack
-                .filter(
-                  (item): item is TriageUndoRecord =>
-                    Boolean(item) &&
-                    typeof item.reqId === 'string' &&
-                    Boolean(item.originalRequirement)
-                )
-                .map((item) => ({
-                  reqId: item.reqId,
-                  decision: item.decision,
-                  statement: item.statement,
-                  originalRequirement: item.originalRequirement,
-                  addedQuestionId: item.addedQuestionId,
+              if (savedTurns.length > 0) {
+                const normalizedTurns: AuditTurn[] = savedTurns.map((t) => ({
+                  ...t,
+                  result: {
+                    ...t.result,
+                    presetId: isValidPresetId(t.result.presetId)
+                      ? t.result.presetId
+                      : hydratedPresetId,
+                    deliverables: Array.isArray(t.result.deliverables)
+                      ? t.result.deliverables
+                      : [],
+                  },
                 }));
-              setTriageUndoStack(safeStack);
+                const hydratedIdx =
+                  typeof parsed.activeTurnIndex === 'number'
+                    ? Math.max(
+                        0,
+                        Math.min(
+                          parsed.activeTurnIndex,
+                          normalizedTurns.length - 1
+                        )
+                      )
+                    : normalizedTurns.length - 1;
+                turnsRef.current = normalizedTurns;
+                setTurns(normalizedTurns);
+                setActiveTurnIndex(hydratedIdx);
+              } else if (savedResult) {
+                const hydratedSingle: BriefAnalysisResult = {
+                  ...savedResult,
+                  presetId: hydratedPresetId,
+                  deliverables: Array.isArray(savedResult.deliverables)
+                    ? savedResult.deliverables
+                    : [],
+                };
+                const initialTurn: AuditTurn = {
+                  turnNumber: hydratedSingle.turnNumber ?? 1,
+                  rawInput:
+                    hydratedSingle.clientReply ?? hydratedSingle.rawInput,
+                  result: hydratedSingle,
+                  diff: hydratedSingle.diffSummary,
+                  createdAt: hydratedSingle.meta?.analyzedAt ?? '',
+                };
+                turnsRef.current = [initialTurn];
+                setTurns([initialTurn]);
+                setActiveTurnIndex(0);
+              }
+
+              if (Array.isArray(parsed.triageUndoStack)) {
+                const safeStack: TriageUndoRecord[] = parsed.triageUndoStack
+                  .filter(
+                    (item): item is TriageUndoRecord =>
+                      Boolean(item) &&
+                      typeof item.reqId === 'string' &&
+                      Boolean(item.originalRequirement)
+                  )
+                  .map((item) => ({
+                    reqId: item.reqId,
+                    decision: item.decision,
+                    statement: item.statement,
+                    originalRequirement: item.originalRequirement,
+                    addedQuestionId: item.addedQuestionId,
+                  }));
+                setTriageUndoStack(safeStack);
+              }
+              if (typeof parsed.includeSetupContent === 'boolean') {
+                setIncludeSetupContent(parsed.includeSetupContent);
+              }
+              if (typeof parsed.includeDesignRefs === 'boolean') {
+                setIncludeDesignRefs(parsed.includeDesignRefs);
+              }
+              if (Array.isArray(parsed.excludedQuestionIds)) {
+                setExcludedQuestionIds(
+                  parsed.excludedQuestionIds.filter(
+                    (id): id is string => typeof id === 'string'
+                  )
+                );
+              }
             }
-            if (typeof parsed.includeSetupContent === 'boolean') {
-              setIncludeSetupContent(parsed.includeSetupContent);
-            }
-            if (typeof parsed.includeDesignRefs === 'boolean') {
-              setIncludeDesignRefs(parsed.includeDesignRefs);
-            }
-            if (Array.isArray(parsed.excludedQuestionIds)) {
-              setExcludedQuestionIds(
-                parsed.excludedQuestionIds.filter(
-                  (id): id is string => typeof id === 'string'
-                )
-              );
-            }
+          }
+        }
+
+        if (hasShareHash(window.location.hash)) {
+          const decoded = decodeBriefFromHash(window.location.hash);
+          if (decoded.ok) {
+            setSharedSnapshot(decoded.data);
+            setShareDecodeError(null);
+            setActiveTab('scope');
+            setMobileTab('review');
+          } else {
+            setSharedSnapshot(null);
+            setShareDecodeError(decoded.error);
           }
         }
       } catch {
@@ -385,7 +463,33 @@ export default function HomePage() {
     return () => window.clearTimeout(timer);
   }, []);
 
-  // Auto-save workspace state (including multi-turn history) to localStorage
+  // React to URL hash changes (pasting another #b=... link or browser back/forward)
+  useEffect(() => {
+    const syncFromHash = () => {
+      if (!hasShareHash(window.location.hash)) {
+        setSharedSnapshot(null);
+        setShareDecodeError(null);
+        return;
+      }
+
+      const decoded = decodeBriefFromHash(window.location.hash);
+      if (decoded.ok) {
+        setSharedSnapshot(decoded.data);
+        setShareDecodeError(null);
+        setActiveClauseIds([]);
+        setActiveTab('scope');
+        setMobileTab('review');
+      } else {
+        setSharedSnapshot(null);
+        setShareDecodeError(decoded.error);
+      }
+    };
+
+    window.addEventListener('hashchange', syncFromHash);
+    return () => window.removeEventListener('hashchange', syncFromHash);
+  }, []);
+
+  // Auto-save local workspace state (never overwrites with read-only shared snapshots)
   useEffect(() => {
     if (!hasHydratedStorage) return;
 
@@ -432,7 +536,7 @@ export default function HomePage() {
 
   // Global keyboard shortcuts in Workspace Mode (1/2 tabs, Esc clear highlight)
   useEffect(() => {
-    if (!result || isAnalyzing) return;
+    if (!displayResult || isAnalyzing) return;
 
     const handleKeyDown = (e: KeyboardEvent) => {
       const target = e.target as HTMLElement | null;
@@ -460,12 +564,12 @@ export default function HomePage() {
 
     window.addEventListener('keydown', handleKeyDown);
     return () => window.removeEventListener('keydown', handleKeyDown);
-  }, [result, isAnalyzing, isAuditModalOpen, isPresetEditorOpen]);
+  }, [displayResult, isAnalyzing, isAuditModalOpen, isPresetEditorOpen]);
 
   const activeClientQuestions = useMemo(() => {
-    if (!result) return [];
+    if (!displayResult) return [];
     const excludedSet = new Set(excludedQuestionIds);
-    return result.questions.filter(
+    return displayResult.questions.filter(
       (q) =>
         q.resolutionStatus !== 'resolved' &&
         (q.priority === 'P1' ||
@@ -473,15 +577,21 @@ export default function HomePage() {
           (q.priority === 'P3' && includeDesignRefs)) &&
         !excludedSet.has(q.id)
     );
-  }, [result, includeSetupContent, includeDesignRefs, excludedQuestionIds]);
+  }, [
+    displayResult,
+    includeSetupContent,
+    includeDesignRefs,
+    excludedQuestionIds,
+  ]);
 
   const replyClauseIdOffset = useMemo(() => {
-    if (!result?.replyClauses?.length) return 0;
-    const replyLen = result.replyClauses.length;
-    if (result.clauses.length < replyLen) return 0;
-    const firstShifted = result.clauses[result.clauses.length - replyLen];
+    if (!displayResult?.replyClauses?.length) return 0;
+    const replyLen = displayResult.replyClauses.length;
+    if (displayResult.clauses.length < replyLen) return 0;
+    const firstShifted =
+      displayResult.clauses[displayResult.clauses.length - replyLen];
     return firstShifted ? firstShifted.id - 1 : 0;
-  }, [result]);
+  }, [displayResult]);
 
   const activePillarCounts = useMemo(() => {
     const counts: Partial<Record<PresetId, number>> = {};
@@ -869,28 +979,171 @@ export default function HomePage() {
     }
   };
 
+  // --- Zero-Backend Share Link, Read-Only Snapshot & Print A4 PDF Actions ---
+
+  const notifyReadOnlySnapshot = () => {
+    showToast({
+      message: 'Read-only snapshot — click "Clone to Workspace" to edit',
+    });
+  };
+
+  const handlePrintPdf = () => {
+    if (!displayResult || typeof window === 'undefined') return;
+
+    if (afterPrintHandlerRef.current) {
+      window.removeEventListener('afterprint', afterPrintHandlerRef.current);
+      afterPrintHandlerRef.current = null;
+    }
+
+    if (originalTitleRef.current === null) {
+      originalTitleRef.current = document.title;
+    }
+
+    const projectTitle = deriveProjectTitle(displayResult);
+    document.title = `BriefReady - ${projectTitle}`;
+
+    const restoreTitle = () => {
+      if (originalTitleRef.current !== null) {
+        document.title = originalTitleRef.current;
+        originalTitleRef.current = null;
+      }
+      if (afterPrintHandlerRef.current) {
+        window.removeEventListener('afterprint', afterPrintHandlerRef.current);
+        afterPrintHandlerRef.current = null;
+      }
+    };
+
+    afterPrintHandlerRef.current = restoreTitle;
+    window.addEventListener('afterprint', restoreTitle, { once: true });
+    window.print();
+  };
+
+  const handlePreviewShareLink = (mode: ShareMode): ShareEncodeResult | null => {
+    if (!displayResult) return null;
+    const baseUrl =
+      typeof window !== 'undefined'
+        ? `${window.location.origin}${window.location.pathname}${window.location.search}`
+        : '';
+    return encodeBriefForShare(displayResult, { mode, baseUrl });
+  };
+
+  const handleCopyShareLink = async (
+    mode: ShareMode
+  ): Promise<ShareEncodeResult | null> => {
+    const encoded = handlePreviewShareLink(mode);
+    if (!encoded) return null;
+
+    if (!encoded.ok) {
+      showToast({ message: encoded.error }, 5000);
+      return encoded;
+    }
+
+    const copied = await copyToClipboard(encoded.url);
+    if (copied) {
+      showToast(
+        {
+          message: encoded.transcriptTrimmed
+            ? 'Share link copied (raw transcript omitted to fit URL limit)'
+            : mode === 'client_safe'
+              ? 'Client-Safe share link copied'
+              : 'Full Audit share link copied',
+        },
+        encoded.transcriptTrimmed ? 5000 : 3500
+      );
+    }
+    return encoded;
+  };
+
+  const handleCloneSnapshotToWorkspace = () => {
+    if (!sharedSnapshot) return;
+
+    const clonedResult: BriefAnalysisResult = {
+      ...sharedSnapshot.result,
+      turnNumber: sharedSnapshot.result.turnNumber ?? 1,
+    };
+
+    const clonedTurn: AuditTurn = {
+      turnNumber: clonedResult.turnNumber ?? 1,
+      rawInput: clonedResult.clientReply ?? clonedResult.rawInput,
+      result: clonedResult,
+      diff: clonedResult.diffSummary,
+      createdAt: clonedResult.meta.analyzedAt,
+    };
+
+    hasUserEditedRef.current = true;
+    rawInputRef.current = clonedResult.rawInput;
+    presetIdRef.current = clonedResult.presetId;
+    turnsRef.current = [clonedTurn];
+
+    setRawInput(clonedResult.rawInput);
+    setPresetId(clonedResult.presetId);
+    setIsManualPreset(true);
+    setTurns([clonedTurn]);
+    setActiveTurnIndex(0);
+    setTriageUndoStack([]);
+    setIncludeSetupContent(false);
+    setIncludeDesignRefs(false);
+    setExcludedQuestionIds([]);
+    setActiveClauseIds([]);
+    setErrorMessage(null);
+    setMergeErrorMessage(null);
+    setSharedSnapshot(null);
+    setShareDecodeError(null);
+
+    clearUrlShareHash();
+    showToast({ message: 'Cloned snapshot into your local workspace' });
+  };
+
+  const handleExitSharedSnapshot = () => {
+    setSharedSnapshot(null);
+    setShareDecodeError(null);
+    setActiveClauseIds([]);
+    clearUrlShareHash();
+  };
+
+  const handleRetryCorruptedHash = () => {
+    if (typeof window === 'undefined') return;
+    if (!hasShareHash(window.location.hash)) {
+      setShareDecodeError(null);
+      return;
+    }
+    const decoded = decodeBriefFromHash(window.location.hash);
+    if (decoded.ok) {
+      setSharedSnapshot(decoded.data);
+      setShareDecodeError(null);
+    } else {
+      setShareDecodeError(decoded.error);
+    }
+  };
+
   const handleCopyExport = async (
     format: CopyExportFormat
   ): Promise<boolean> => {
-    if (!result) return false;
+    if (!displayResult) return false;
 
     let text = '';
     let label = '';
 
     if (format === 'markdown') {
-      text = formatBriefAsMarkdown(result);
+      text = formatBriefAsMarkdown(displayResult);
       label = 'Markdown brief copied';
     } else if (format === 'plaintext') {
-      text = formatBriefAsPlainText(result);
+      text = formatBriefAsPlainText(displayResult);
       label = 'Plain-text brief copied';
     } else if (format === 'confirmed_scope') {
-      text = formatConfirmedScopeAsList(result.requirements);
+      text = formatConfirmedScopeAsList(displayResult.requirements);
       label = 'Confirmed scope copied';
     } else if (format === 'whatsapp') {
-      text = formatQuestionsForWhatsApp(activeClientQuestions, result.presetId);
+      text = formatQuestionsForWhatsApp(
+        activeClientQuestions,
+        displayResult.presetId
+      );
       label = 'WhatsApp reply copied';
     } else {
-      text = formatQuestionsForEmail(activeClientQuestions, result.presetId);
+      text = formatQuestionsForEmail(
+        activeClientQuestions,
+        displayResult.presetId
+      );
       label = 'Email reply copied';
     }
 
@@ -966,6 +1219,10 @@ export default function HomePage() {
     reqId: string,
     decision: 'confirmed' | 'ask_client'
   ) => {
+    if (isReadOnlySnapshot) {
+      notifyReadOnlySnapshot();
+      return;
+    }
     if (!result) return;
 
     const targetReq = result.requirements.find((r) => r.id === reqId);
@@ -1051,6 +1308,11 @@ export default function HomePage() {
     nextValue: string,
     isResolved: boolean
   ) => {
+    if (isReadOnlySnapshot) {
+      notifyReadOnlySnapshot();
+      return;
+    }
+
     updateActiveTurnResult((curr) => {
       const nextMissingDecisions = curr.missingDecisions.map((decision) =>
         decision.id === decisionId
@@ -1106,6 +1368,10 @@ export default function HomePage() {
     id: string,
     updates: { question: string; priority: QuestionPriority }
   ) => {
+    if (isReadOnlySnapshot) {
+      notifyReadOnlySnapshot();
+      return;
+    }
     if (!result) return;
     const prevQuestion = result.questions.find((q) => q.id === id);
 
@@ -1123,6 +1389,10 @@ export default function HomePage() {
   };
 
   const handleDeleteQuestion = (id: string) => {
+    if (isReadOnlySnapshot) {
+      notifyReadOnlySnapshot();
+      return;
+    }
     setExcludedQuestionIds((prev) => prev.filter((item) => item !== id));
     updateActiveTurnResult((curr) => ({
       ...curr,
@@ -1134,6 +1404,11 @@ export default function HomePage() {
     question: string;
     priority: QuestionPriority;
   }) => {
+    if (isReadOnlySnapshot) {
+      notifyReadOnlySnapshot();
+      return;
+    }
+
     const categoryLabel =
       item.priority === 'P1'
         ? 'Scope & Deadline'
@@ -1162,466 +1437,653 @@ export default function HomePage() {
   };
 
   // Derived workspace counts
-  const confirmedCount = result
-    ? result.requirements.filter((r) => r.status === 'Confirmed').length
+  const confirmedCount = displayResult
+    ? displayResult.requirements.filter((r) => r.status === 'Confirmed').length
     : 0;
-  const unclearCount = result
-    ? result.requirements.filter((r) => r.status === 'Unclear').length
+  const unclearCount = displayResult
+    ? displayResult.requirements.filter((r) => r.status === 'Unclear').length
     : 0;
-  const pendingTriageItems = result
-    ? result.requirements.filter((r) => r.status === 'Needs_User_Call')
+  const pendingTriageItems = displayResult
+    ? displayResult.requirements.filter((r) => r.status === 'Needs_User_Call')
     : [];
-  const unresolvedMissingCount = result
-    ? result.missingDecisions.filter((m) => !m.isResolved).length
+  const unresolvedMissingCount = displayResult
+    ? displayResult.missingDecisions.filter((m) => !m.isResolved).length
     : 0;
   const openAttentionCount =
     pendingTriageItems.length + unresolvedMissingCount + unclearCount;
 
-  const suggestedPresetId: PresetId = result
-    ? inferPresetFromText(result.rawInput)
+  const suggestedPresetId: PresetId = displayResult
+    ? inferPresetFromText(displayResult.rawInput)
     : DEFAULT_PRESET_ID;
   const isAutoSelectedPreset =
-    Boolean(result) &&
+    Boolean(displayResult) &&
+    !isReadOnlySnapshot &&
     !isManualPreset &&
-    result?.presetId === suggestedPresetId;
+    displayResult?.presetId === suggestedPresetId;
 
-  const activeEditorPresetId: PresetId = result?.presetId ?? presetId;
+  const activeEditorPresetId: PresetId = displayResult?.presetId ?? presetId;
   const activeEditorPillars = useMemo(
     () => getEditablePillarsForPreset(activeEditorPresetId, presetStore),
     [activeEditorPresetId, presetStore]
   );
 
-  const readiness = result
+  const readiness = displayResult
     ? getReadinessCopy(
-        result.clarity.score,
+        displayResult.clarity.score,
         pendingTriageItems.length,
         unresolvedMissingCount,
-        unclearCount
+        unclearCount,
+        isClientSafeSnapshot
       )
     : null;
 
   const nextTurnNumber =
     turns.length > 0 ? turns[turns.length - 1].turnNumber + 1 : 2;
-  const showWorkspace = Boolean(result) && !isAnalyzing;
+  const showWorkspace =
+    Boolean(displayResult) && !isAnalyzing && !shareDecodeError;
 
   return (
-    <div className="flex min-h-screen flex-col bg-zinc-50 dark:bg-zinc-950">
-      <Header
-        hasResult={Boolean(result)}
-        isAnalyzing={isAnalyzing}
-        onClearLocalData={handleStartNewBrief}
-        onCopyExport={handleCopyExport}
-        showConfirmedScopeExport={confirmedCount > 0}
-      />
+    <>
+      <div className="flex min-h-screen flex-col bg-zinc-50 dark:bg-zinc-950 print:hidden">
+        <Header
+          hasResult={Boolean(displayResult) && !shareDecodeError}
+          isAnalyzing={isAnalyzing}
+          onClearLocalData={
+            isReadOnlySnapshot ? handleExitSharedSnapshot : handleStartNewBrief
+          }
+          onCopyExport={handleCopyExport}
+          onPrintPdf={handlePrintPdf}
+          onPreviewShareLink={handlePreviewShareLink}
+          onCopyShareLink={handleCopyShareLink}
+          isReadOnlySnapshot={isReadOnlySnapshot}
+          sharedSnapshotMode={sharedSnapshot?.mode}
+          showConfirmedScopeExport={confirmedCount > 0}
+        />
 
-      <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-4 py-6 sm:px-6">
-        {!showWorkspace ? (
-          /* State A: Focused Intake & Calm Loading */
-          <div className="flex flex-1 flex-col justify-center">
-            <InputComposer
-              rawInput={rawInput}
-              onRawInputChange={handleRawInputChange}
-              onSelectSample={handleSelectSample}
-              isAnalyzing={isAnalyzing}
-              onAnalyze={() => runAnalysis()}
-              errorMessage={errorMessage}
-            />
-          </div>
-        ) : (
-          /* State B: Focused Split-Screen Workspace */
-          result &&
-          readiness && (
-            <div className="flex flex-1 flex-col gap-5">
-              {/* Inline Error Notice if Re-analyze Failed */}
-              {errorMessage && (
-                <div
-                  role="alert"
-                  className="rounded-xl border border-rose-200/80 bg-rose-50/80 px-4 py-2.5 text-[13px] text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200"
-                >
-                  {errorMessage}
-                </div>
-              )}
-
-              {/* Mobile View Switcher */}
+        <main className="mx-auto flex w-full max-w-7xl flex-1 flex-col px-4 py-6 sm:px-6">
+          {shareDecodeError ? (
+            /* Graceful Corrupted / Truncated Share Link Recovery Card */
+            <div className="flex flex-1 flex-col items-center justify-center py-12">
               <div
-                role="tablist"
-                aria-label="Workspace view"
-                className="grid grid-cols-2 rounded-xl border border-zinc-200/80 bg-white p-1 lg:hidden dark:border-zinc-800 dark:bg-zinc-900"
+                role="alert"
+                className="w-full max-w-md rounded-2xl border border-rose-200/80 bg-white p-6 text-center shadow-xs dark:border-rose-900/60 dark:bg-zinc-900"
               >
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobileTab === 'source'}
-                  onClick={() => setMobileTab('source')}
-                  className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
-                    mobileTab === 'source'
-                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-                      : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
-                  }`}
-                >
-                  Client message
-                </button>
-                <button
-                  type="button"
-                  role="tab"
-                  aria-selected={mobileTab === 'review'}
-                  onClick={() => setMobileTab('review')}
-                  className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
-                    mobileTab === 'review'
-                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-                      : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
-                  }`}
-                >
-                  Scope review
-                </button>
-              </div>
-
-              {/* 12-Col Split Desk */}
-              <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
-                {/* Left Pane: Natural Client Message + Inline Edit */}
-                <div
-                  className={`lg:col-span-5 ${
-                    mobileTab === 'source' ? 'block' : 'hidden lg:block'
-                  }`}
-                >
-                  <SourcePane
-                    rawInput={result.rawInput}
-                    clauses={result.clauses}
-                    vagueHits={result.vagueHits}
-                    activeClauseIds={activeClauseIds}
-                    activeHighlightTone={activeHighlightTone}
-                    highlightNonce={highlightNonce}
-                    isAnalyzing={isAnalyzing}
-                    onSelectClause={handleSelectSourceClause}
-                    onClearSelection={() => setActiveClauseIds([])}
-                    onReanalyze={(nextText) =>
-                      runAnalysis(nextText, undefined, false)
-                    }
-                  />
+                <div className="mx-auto flex h-11 w-11 items-center justify-center rounded-xl bg-rose-50 text-rose-600 dark:bg-rose-950/60 dark:text-rose-400">
+                  <Link2Off className="h-5 w-5" aria-hidden="true" />
                 </div>
 
-                {/* Right Pane: Readiness + Turn History + Reply Merge + 2 Focused Tabs */}
-                <section
-                  aria-label="Scope review workspace"
-                  className={`flex flex-col gap-5 lg:col-span-7 ${
-                    mobileTab === 'review' ? 'block' : 'hidden lg:block'
-                  }`}
-                >
-                  {/* Scope Readiness Header */}
-                  <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 dark:border-zinc-800/80 dark:bg-zinc-900">
-                    <div className="flex flex-wrap items-center justify-between gap-3">
-                      <div className="flex items-center gap-2.5">
-                        <span
-                          className={`h-2.5 w-2.5 shrink-0 rounded-full ${readiness.tone.dot}`}
-                          aria-hidden="true"
-                        />
-                        <h2 className="text-[15px] font-semibold text-zinc-900 dark:text-zinc-100">
-                          {readiness.verdict}
-                        </h2>
-                        <span
-                          className={`font-mono text-sm font-semibold tabular-nums ${readiness.tone.text}`}
-                        >
-                          {result.clarity.score}/100
-                        </span>
-                      </div>
+                <h1 className="mt-4 text-base font-semibold text-zinc-900 dark:text-zinc-100">
+                  Shared brief link couldn&apos;t be opened
+                </h1>
+                <p className="mt-2 text-[13px] leading-relaxed text-zinc-600 dark:text-zinc-400">
+                  {shareDecodeError.message}
+                </p>
 
-                      {/* Quiet Explanatory Project Type Popover + Customize Trigger */}
-                      <ProjectTypeMenu
-                        activePresetId={result.presetId}
-                        suggestedPresetId={suggestedPresetId}
-                        isAutoSelected={isAutoSelectedPreset}
-                        activePillarCounts={activePillarCounts}
-                        customizedPresetIds={customizedPresetIds}
-                        disabled={isAnalyzing || isMergingReply}
-                        onSelectPreset={(nextPreset) =>
-                          runAnalysis(result.rawInput, nextPreset, true)
-                        }
-                        onCustomizePreset={() => setIsPresetEditorOpen(true)}
-                      />
-                    </div>
+                <p className="mt-3 inline-flex rounded-md bg-zinc-100 px-2 py-0.5 font-mono text-[11px] text-zinc-500 dark:bg-zinc-800 dark:text-zinc-400">
+                  Code: {shareDecodeError.code}
+                </p>
 
-                    {/* Smooth Live Progress Bar */}
-                    <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
-                      <div
-                        className={`h-full rounded-full transition-all duration-500 ease-out ${readiness.tone.bar}`}
-                        style={{
-                          width: `${Math.max(4, Math.min(100, result.clarity.score))}%`,
-                        }}
-                      />
-                    </div>
-
-                    <p className="mt-2.5 text-[13px] text-zinc-500 dark:text-zinc-400">
-                      {readiness.summary}
-                    </p>
-
-                    {/* Turn History Switcher + Undo Last Merge (Visible when 2+ turns exist) */}
-                    {turns.length > 1 && (
-                      <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
-                        <div className="flex flex-wrap items-center gap-1.5">
-                          <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 dark:text-zinc-400">
-                            <History
-                              className="h-3.5 w-3.5"
-                              aria-hidden="true"
-                            />
-                            <span>Turns:</span>
-                          </span>
-                          <div
-                            role="group"
-                            aria-label="Audit turn history"
-                            className="inline-flex flex-wrap items-center gap-1"
-                          >
-                            {turns.map((turn, idx) => {
-                              const isSelected = idx === safeActiveTurnIndex;
-                              return (
-                                <button
-                                  key={turn.turnNumber}
-                                  type="button"
-                                  aria-pressed={isSelected}
-                                  onClick={() => {
-                                    setActiveTurnIndex(idx);
-                                    setActiveClauseIds([]);
-                                  }}
-                                  className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
-                                    isSelected
-                                      ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
-                                      : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-zinc-100'
-                                  }`}
-                                >
-                                  <span>Turn {turn.turnNumber}</span>
-                                  <span className="font-mono text-[10px] opacity-75">
-                                    {turn.result.clarity.score}
-                                  </span>
-                                </button>
-                              );
-                            })}
-                          </div>
-                        </div>
-
-                        <button
-                          type="button"
-                          onClick={handleUndoLastMerge}
-                          disabled={isMergingReply}
-                          className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
-                        >
-                          <Undo2 className="h-3 w-3" aria-hidden="true" />
-                          <span>Undo Last Merge</span>
-                        </button>
-                      </div>
-                    )}
-
-                    {/* Subtle Offline Fallback Strip */}
-                    {(result.meta.mode === 'offline_fallback' ||
-                      result.meta.warning) && (
-                      <div
-                        role="status"
-                        className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400"
-                      >
-                        <span>
-                          Quick local check used while AI was busy — everything
-                          stays grounded in the client’s text.
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            runAnalysis(
-                              result.rawInput,
-                              result.presetId,
-                              isManualPreset
-                            )
-                          }
-                          className="inline-flex shrink-0 items-center gap-1 font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-zinc-100"
-                        >
-                          <RefreshCw className="h-3 w-3" aria-hidden="true" />
-                          <span>Retry with AI</span>
-                        </button>
-                      </div>
-                    )}
-                  </div>
-
-                  {/* Paste Client Reply (Turn 2+) Composer */}
-                  <ClientReplyComposer
-                    nextTurnNumber={nextTurnNumber}
-                    isMerging={isMergingReply}
-                    errorMessage={mergeErrorMessage}
-                    isViewingHistoricalTurn={isViewingHistoricalTurn}
-                    onMergeReply={handleMergeClientReply}
-                  />
-
-                  {/* 2-Tab Underline Navigation */}
-                  <div
-                    role="tablist"
-                    aria-label="Brief sections"
-                    className="flex items-center gap-6 border-b border-zinc-200/80 px-1 dark:border-zinc-800"
+                <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                  <button
+                    type="button"
+                    onClick={handleExitSharedSnapshot}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl bg-zinc-900 px-4 text-xs font-semibold text-white transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
                   >
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === 'scope'}
-                      onClick={() => setActiveTab('scope')}
-                      className={`relative flex items-center gap-2 pb-3 text-[13px] font-medium transition ${
-                        activeTab === 'scope'
-                          ? 'text-zinc-900 dark:text-zinc-100'
-                          : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-                      }`}
-                    >
-                      <span>Scope &amp; Risks</span>
-                      {openAttentionCount > 0 && (
-                        <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                          {openAttentionCount}
-                        </span>
-                      )}
-                      {activeTab === 'scope' && (
-                        <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
-                      )}
-                    </button>
-
-                    <button
-                      type="button"
-                      role="tab"
-                      aria-selected={activeTab === 'reply'}
-                      onClick={() => setActiveTab('reply')}
-                      className={`relative flex items-center gap-2 pb-3 text-[13px] font-medium transition ${
-                        activeTab === 'reply'
-                          ? 'text-zinc-900 dark:text-zinc-100'
-                          : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
-                      }`}
-                    >
-                      <span>Client Reply</span>
-                      <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
-                        {activeClientQuestions.length}
-                      </span>
-                      {activeTab === 'reply' && (
-                        <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
-                      )}
-                    </button>
-                  </div>
-
-                  {/* Active Tab Panel */}
-                  <div className="space-y-4">
-                    {activeTab === 'scope' && (
-                      <>
-                        {result.diffSummary && (
-                          <DiffSummaryPanel
-                            diffSummary={result.diffSummary}
-                            replyClauseIdOffset={replyClauseIdOffset}
-                            onSpotlightClauses={handleSpotlightClauses}
-                          />
-                        )}
-
-                        <HitleTriageBar
-                          pendingItems={pendingTriageItems}
-                          activeClauseIds={activeClauseIds}
-                          onConfirmItem={(reqId) =>
-                            handleTriageDecision(reqId, 'confirmed')
-                          }
-                          onAskClientItem={(reqId) =>
-                            handleTriageDecision(reqId, 'ask_client')
-                          }
-                          onSpotlightClauses={handleSpotlightClauses}
-                        />
-
-                        <BucketSection
-                          requirements={result.requirements}
-                          missingDecisions={result.missingDecisions}
-                          activeClauseIds={activeClauseIds}
-                          undoableReqIds={triageUndoStack.map(
-                            (item) => item.reqId
-                          )}
-                          onUndoTriage={handleUndoTriage}
-                          onSpotlightClauses={handleSpotlightClauses}
-                          onUpdateMissingDecision={handleUpdateMissingDecision}
-                        />
-                      </>
-                    )}
-
-                    {activeTab === 'reply' && (
-                      <ClientQuestions
-                        questions={result.questions}
-                        presetId={result.presetId}
-                        diffSummary={result.diffSummary}
-                        turnNumber={result.turnNumber}
-                        includeSetupContent={includeSetupContent}
-                        includeDesignRefs={includeDesignRefs}
-                        excludedQuestionIds={excludedQuestionIds}
-                        onToggleSetupContent={() =>
-                          setIncludeSetupContent((prev) => !prev)
-                        }
-                        onToggleDesignRefs={() =>
-                          setIncludeDesignRefs((prev) => !prev)
-                        }
-                        onToggleQuestionIncluded={handleToggleQuestionIncluded}
-                        onUpdateQuestion={handleUpdateQuestion}
-                        onDeleteQuestion={handleDeleteQuestion}
-                        onAddQuestion={handleAddQuestion}
-                        onSpotlightClauses={handleSpotlightClauses}
-                      />
-                    )}
-                  </div>
-                </section>
+                    <span>
+                      {result
+                        ? 'Return to my workspace'
+                        : 'Start a fresh brief'}
+                    </span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={handleRetryCorruptedHash}
+                    className="inline-flex h-9 items-center gap-1.5 rounded-xl border border-zinc-200 bg-white px-3.5 text-xs font-medium text-zinc-700 transition hover:bg-zinc-50 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800"
+                  >
+                    <RefreshCw className="h-3.5 w-3.5" aria-hidden="true" />
+                    <span>Retry link</span>
+                  </button>
+                </div>
               </div>
             </div>
-          )
-        )}
-      </main>
+          ) : !showWorkspace ? (
+            /* State A: Focused Intake & Calm Loading */
+            <div className="flex flex-1 flex-col justify-center">
+              <InputComposer
+                rawInput={rawInput}
+                onRawInputChange={handleRawInputChange}
+                onSelectSample={handleSelectSample}
+                isAnalyzing={isAnalyzing}
+                onAnalyze={() => runAnalysis()}
+                errorMessage={errorMessage}
+              />
+            </div>
+          ) : (
+            /* State B: Focused Split-Screen Workspace */
+            displayResult &&
+            readiness && (
+              <div className="flex flex-1 flex-col gap-5">
+                {/* Read-Only Shared Snapshot Banner */}
+                {isReadOnlySnapshot && sharedSnapshot && (
+                  <div
+                    role="region"
+                    aria-label="Shared snapshot banner"
+                    className="flex flex-wrap items-center justify-between gap-3 rounded-2xl border border-zinc-200 bg-white px-4 py-3 shadow-xs dark:border-zinc-800 dark:bg-zinc-900"
+                  >
+                    <div className="flex flex-wrap items-center gap-2.5">
+                      <span className="inline-flex items-center gap-1.5 rounded-full bg-zinc-900 px-2.5 py-0.5 text-[11px] font-semibold text-white dark:bg-zinc-100 dark:text-zinc-950">
+                        {isClientSafeSnapshot ? (
+                          <ShieldCheck className="h-3 w-3" aria-hidden="true" />
+                        ) : (
+                          <Eye className="h-3 w-3" aria-hidden="true" />
+                        )}
+                        <span>
+                          {isClientSafeSnapshot
+                            ? 'Client-Safe Snapshot'
+                            : 'Full Audit Snapshot'}
+                        </span>
+                      </span>
 
-      {/* Verification Details Modal (Opened from quiet footer link) */}
-      <AuditInspectorModal
-        isOpen={isAuditModalOpen}
-        result={result}
-        onClose={() => setIsAuditModalOpen(false)}
-      />
+                      <span className="rounded-full bg-zinc-100 px-2 py-0.5 text-[11px] font-medium text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                        Read-only
+                      </span>
 
-      {/* Custom Scoping Pillars Modal */}
-      <PresetEditorModal
-        isOpen={isPresetEditorOpen}
-        presetId={activeEditorPresetId}
-        initialPillars={activeEditorPillars}
-        isCustomized={isPresetCustomized(activeEditorPresetId, presetStore)}
-        onSave={handleSaveCustomPillars}
-        onResetDefaults={handleResetPresetDefaults}
-        onClose={() => setIsPresetEditorOpen(false)}
-      />
+                      {sharedSnapshot.transcriptTrimmed && (
+                        <span className="inline-flex items-center gap-1 rounded-full bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/50 dark:text-amber-300">
+                          <AlertTriangle
+                            className="h-3 w-3"
+                            aria-hidden="true"
+                          />
+                          <span>Transcript omitted (URL limit)</span>
+                        </span>
+                      )}
 
-      {/* Zero-Layout-Shift Floating Bottom Toast */}
-      {toast && (
-        <div
-          role="status"
-          className="animate-toast-in fixed bottom-5 left-1/2 z-50 flex items-center gap-3 rounded-full bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-950"
-        >
-          <span>{toast.message}</span>
-          {toast.onUndo && (
-            <button
-              type="button"
-              onClick={toast.onUndo}
-              className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-semibold text-white transition hover:bg-white/25 dark:bg-zinc-900/10 dark:text-zinc-950 dark:hover:bg-zinc-900/20"
-            >
-              <Undo2 className="h-3 w-3" aria-hidden="true" />
-              <span>{toast.undoLabel ?? 'Undo'}</span>
-            </button>
+                      <span className="text-xs text-zinc-500 dark:text-zinc-400">
+                        Your local workspace stays untouched until you clone.
+                      </span>
+                    </div>
+
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={handleExitSharedSnapshot}
+                        className="inline-flex h-8 items-center gap-1 rounded-lg border border-zinc-200 bg-white px-2.5 text-xs font-medium text-zinc-600 transition hover:bg-zinc-50 hover:text-zinc-900 dark:border-zinc-700 dark:bg-zinc-900 dark:text-zinc-300 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                      >
+                        <X className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Exit</span>
+                      </button>
+
+                      <button
+                        type="button"
+                        onClick={handleCloneSnapshotToWorkspace}
+                        className="inline-flex h-8 items-center gap-1.5 rounded-lg bg-zinc-900 px-3 text-xs font-semibold text-white transition hover:bg-zinc-800 dark:bg-zinc-100 dark:text-zinc-950 dark:hover:bg-zinc-200"
+                      >
+                        <CopyPlus className="h-3.5 w-3.5" aria-hidden="true" />
+                        <span>Clone to Workspace</span>
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {/* Inline Error Notice if Re-analyze Failed */}
+                {errorMessage && !isReadOnlySnapshot && (
+                  <div
+                    role="alert"
+                    className="rounded-xl border border-rose-200/80 bg-rose-50/80 px-4 py-2.5 text-[13px] text-rose-800 dark:border-rose-900/70 dark:bg-rose-950/40 dark:text-rose-200"
+                  >
+                    {errorMessage}
+                  </div>
+                )}
+
+                {/* Mobile View Switcher */}
+                <div
+                  role="tablist"
+                  aria-label="Workspace view"
+                  className="grid grid-cols-2 rounded-xl border border-zinc-200/80 bg-white p-1 lg:hidden dark:border-zinc-800 dark:bg-zinc-900"
+                >
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mobileTab === 'source'}
+                    onClick={() => setMobileTab('source')}
+                    className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
+                      mobileTab === 'source'
+                        ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                        : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                    }`}
+                  >
+                    Client message
+                  </button>
+                  <button
+                    type="button"
+                    role="tab"
+                    aria-selected={mobileTab === 'review'}
+                    onClick={() => setMobileTab('review')}
+                    className={`rounded-lg px-3 py-1.5 text-[13px] font-medium transition ${
+                      mobileTab === 'review'
+                        ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                        : 'text-zinc-600 hover:text-zinc-900 dark:text-zinc-400 dark:hover:text-zinc-100'
+                    }`}
+                  >
+                    Scope review
+                  </button>
+                </div>
+
+                {/* 12-Col Split Desk */}
+                <div className="grid grid-cols-1 gap-6 lg:grid-cols-12 lg:items-start">
+                  {/* Left Pane: Natural Client Message + Inline Edit */}
+                  <div
+                    className={`lg:col-span-5 ${
+                      mobileTab === 'source' ? 'block' : 'hidden lg:block'
+                    }`}
+                  >
+                    {isReadOnlySnapshot &&
+                    (sharedSnapshot?.transcriptTrimmed ||
+                      !displayResult.rawInput.trim()) ? (
+                      <section
+                        aria-label="Client message omitted"
+                        className="rounded-2xl border border-zinc-200/80 bg-white p-5 dark:border-zinc-800/80 dark:bg-zinc-900"
+                      >
+                        <div className="flex items-center justify-between gap-2 border-b border-zinc-100 pb-3 dark:border-zinc-800">
+                          <div className="flex items-center gap-2">
+                            <FileText
+                              className="h-4 w-4 text-zinc-400"
+                              aria-hidden="true"
+                            />
+                            <h2 className="text-[13px] font-semibold text-zinc-900 dark:text-zinc-100">
+                              Client message
+                            </h2>
+                          </div>
+                          <span className="rounded-md bg-amber-50 px-2 py-0.5 text-[11px] font-medium text-amber-800 dark:bg-amber-950/60 dark:text-amber-300">
+                            Omitted in link
+                          </span>
+                        </div>
+                        <p className="mt-3 text-[13px] leading-relaxed text-zinc-500 dark:text-zinc-400">
+                          The raw message transcript was automatically omitted
+                          to keep this shareable link within browser URL length
+                          limits. All confirmed scope, open details, and client
+                          questions are preserved on the right.
+                        </p>
+                      </section>
+                    ) : (
+                      <SourcePane
+                        rawInput={displayResult.rawInput}
+                        clauses={displayResult.clauses}
+                        vagueHits={displayResult.vagueHits}
+                        activeClauseIds={activeClauseIds}
+                        activeHighlightTone={activeHighlightTone}
+                        highlightNonce={highlightNonce}
+                        isAnalyzing={isAnalyzing}
+                        onSelectClause={handleSelectSourceClause}
+                        onClearSelection={() => setActiveClauseIds([])}
+                        onReanalyze={(nextText) => {
+                          if (isReadOnlySnapshot) {
+                            notifyReadOnlySnapshot();
+                            return;
+                          }
+                          void runAnalysis(nextText, undefined, false);
+                        }}
+                      />
+                    )}
+                  </div>
+
+                  {/* Right Pane: Readiness + Turn History + Reply Merge + 2 Focused Tabs */}
+                  <section
+                    aria-label="Scope review workspace"
+                    className={`flex flex-col gap-5 lg:col-span-7 ${
+                      mobileTab === 'review' ? 'block' : 'hidden lg:block'
+                    }`}
+                  >
+                    {/* Scope Readiness Header */}
+                    <div className="rounded-2xl border border-zinc-200/80 bg-white p-5 dark:border-zinc-800/80 dark:bg-zinc-900">
+                      <div className="flex flex-wrap items-center justify-between gap-3">
+                        <div className="flex items-center gap-2.5">
+                          <span
+                            className={`h-2.5 w-2.5 shrink-0 rounded-full ${readiness.tone.dot}`}
+                            aria-hidden="true"
+                          />
+                          <h2 className="text-[15px] font-semibold text-zinc-900 dark:text-zinc-100">
+                            {readiness.verdict}
+                          </h2>
+                          <span
+                            className={`font-mono text-sm font-semibold tabular-nums ${readiness.tone.text}`}
+                          >
+                            {displayResult.clarity.score}/100
+                          </span>
+                        </div>
+
+                        {/* Quiet Explanatory Project Type Popover + Customize Trigger */}
+                        <ProjectTypeMenu
+                          activePresetId={displayResult.presetId}
+                          suggestedPresetId={suggestedPresetId}
+                          isAutoSelected={isAutoSelectedPreset}
+                          activePillarCounts={activePillarCounts}
+                          customizedPresetIds={customizedPresetIds}
+                          disabled={
+                            isAnalyzing || isMergingReply || isReadOnlySnapshot
+                          }
+                          onSelectPreset={(nextPreset) =>
+                            runAnalysis(displayResult.rawInput, nextPreset, true)
+                          }
+                          onCustomizePreset={() => setIsPresetEditorOpen(true)}
+                        />
+                      </div>
+
+                      {/* Smooth Live Progress Bar */}
+                      <div className="mt-3 h-1.5 w-full overflow-hidden rounded-full bg-zinc-100 dark:bg-zinc-800">
+                        <div
+                          className={`h-full rounded-full transition-all duration-500 ease-out ${readiness.tone.bar}`}
+                          style={{
+                            width: `${Math.max(4, Math.min(100, displayResult.clarity.score))}%`,
+                          }}
+                        />
+                      </div>
+
+                      <p className="mt-2.5 text-[13px] text-zinc-500 dark:text-zinc-400">
+                        {readiness.summary}
+                      </p>
+
+                      {/* Turn History Switcher + Undo Last Merge (Visible when 2+ turns exist) */}
+                      {!isReadOnlySnapshot && turns.length > 1 && (
+                        <div className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 dark:border-zinc-800">
+                          <div className="flex flex-wrap items-center gap-1.5">
+                            <span className="inline-flex items-center gap-1 text-xs font-medium text-zinc-500 dark:text-zinc-400">
+                              <History
+                                className="h-3.5 w-3.5"
+                                aria-hidden="true"
+                              />
+                              <span>Turns:</span>
+                            </span>
+                            <div
+                              role="group"
+                              aria-label="Audit turn history"
+                              className="inline-flex flex-wrap items-center gap-1"
+                            >
+                              {turns.map((turn, idx) => {
+                                const isSelected = idx === safeActiveTurnIndex;
+                                return (
+                                  <button
+                                    key={turn.turnNumber}
+                                    type="button"
+                                    aria-pressed={isSelected}
+                                    onClick={() => {
+                                      setActiveTurnIndex(idx);
+                                      setActiveClauseIds([]);
+                                    }}
+                                    className={`inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium transition ${
+                                      isSelected
+                                        ? 'bg-zinc-900 text-white dark:bg-zinc-100 dark:text-zinc-950'
+                                        : 'bg-zinc-100 text-zinc-600 hover:bg-zinc-200 hover:text-zinc-900 dark:bg-zinc-800 dark:text-zinc-300 dark:hover:bg-zinc-700 dark:hover:text-zinc-100'
+                                    }`}
+                                  >
+                                    <span>Turn {turn.turnNumber}</span>
+                                    <span className="font-mono text-[10px] opacity-75">
+                                      {turn.result.clarity.score}
+                                    </span>
+                                  </button>
+                                );
+                              })}
+                            </div>
+                          </div>
+
+                          <button
+                            type="button"
+                            onClick={handleUndoLastMerge}
+                            disabled={isMergingReply}
+                            className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs font-medium text-zinc-600 transition hover:bg-zinc-100 hover:text-zinc-900 disabled:opacity-40 dark:text-zinc-400 dark:hover:bg-zinc-800 dark:hover:text-zinc-100"
+                          >
+                            <Undo2 className="h-3 w-3" aria-hidden="true" />
+                            <span>Undo Last Merge</span>
+                          </button>
+                        </div>
+                      )}
+
+                      {/* Subtle Offline Fallback Strip */}
+                      {!isReadOnlySnapshot &&
+                        (displayResult.meta.mode === 'offline_fallback' ||
+                          displayResult.meta.warning) && (
+                          <div
+                            role="status"
+                            className="mt-3.5 flex flex-wrap items-center justify-between gap-2 border-t border-zinc-100 pt-3 text-xs text-zinc-500 dark:border-zinc-800 dark:text-zinc-400"
+                          >
+                            <span>
+                              Quick local check used while AI was busy —
+                              everything stays grounded in the client’s text.
+                            </span>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                runAnalysis(
+                                  displayResult.rawInput,
+                                  displayResult.presetId,
+                                  isManualPreset
+                                )
+                              }
+                              className="inline-flex shrink-0 items-center gap-1 font-medium text-zinc-900 underline-offset-4 hover:underline dark:text-zinc-100"
+                            >
+                              <RefreshCw
+                                className="h-3 w-3"
+                                aria-hidden="true"
+                              />
+                              <span>Retry with AI</span>
+                            </button>
+                          </div>
+                        )}
+                    </div>
+
+                    {/* Paste Client Reply (Turn 2+) Composer */}
+                    {!isReadOnlySnapshot && (
+                      <ClientReplyComposer
+                        nextTurnNumber={nextTurnNumber}
+                        isMerging={isMergingReply}
+                        errorMessage={mergeErrorMessage}
+                        isViewingHistoricalTurn={isViewingHistoricalTurn}
+                        onMergeReply={handleMergeClientReply}
+                      />
+                    )}
+
+                    {/* 2-Tab Underline Navigation */}
+                    <div
+                      role="tablist"
+                      aria-label="Brief sections"
+                      className="flex items-center gap-6 border-b border-zinc-200/80 px-1 dark:border-zinc-800"
+                    >
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'scope'}
+                        onClick={() => setActiveTab('scope')}
+                        className={`relative flex items-center gap-2 pb-3 text-[13px] font-medium transition ${
+                          activeTab === 'scope'
+                            ? 'text-zinc-900 dark:text-zinc-100'
+                            : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        <span>
+                          {isClientSafeSnapshot
+                            ? 'Scope & Details'
+                            : 'Scope & Risks'}
+                        </span>
+                        {openAttentionCount > 0 && (
+                          <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                            {openAttentionCount}
+                          </span>
+                        )}
+                        {activeTab === 'scope' && (
+                          <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
+                        )}
+                      </button>
+
+                      <button
+                        type="button"
+                        role="tab"
+                        aria-selected={activeTab === 'reply'}
+                        onClick={() => setActiveTab('reply')}
+                        className={`relative flex items-center gap-2 pb-3 text-[13px] font-medium transition ${
+                          activeTab === 'reply'
+                            ? 'text-zinc-900 dark:text-zinc-100'
+                            : 'text-zinc-500 hover:text-zinc-800 dark:text-zinc-400 dark:hover:text-zinc-200'
+                        }`}
+                      >
+                        <span>Client Reply</span>
+                        <span className="rounded-full bg-zinc-100 px-1.5 py-0.5 font-mono text-[11px] tabular-nums text-zinc-600 dark:bg-zinc-800 dark:text-zinc-300">
+                          {activeClientQuestions.length}
+                        </span>
+                        {activeTab === 'reply' && (
+                          <span className="absolute inset-x-0 bottom-0 h-0.5 rounded-full bg-zinc-900 dark:bg-zinc-100" />
+                        )}
+                      </button>
+                    </div>
+
+                    {/* Active Tab Panel */}
+                    <div className="space-y-4">
+                      {activeTab === 'scope' && (
+                        <>
+                          {displayResult.diffSummary && (
+                            <DiffSummaryPanel
+                              diffSummary={displayResult.diffSummary}
+                              replyClauseIdOffset={replyClauseIdOffset}
+                              onSpotlightClauses={handleSpotlightClauses}
+                            />
+                          )}
+
+                          {!isClientSafeSnapshot && (
+                            <HitleTriageBar
+                              pendingItems={pendingTriageItems}
+                              activeClauseIds={activeClauseIds}
+                              onConfirmItem={(reqId) =>
+                                handleTriageDecision(reqId, 'confirmed')
+                              }
+                              onAskClientItem={(reqId) =>
+                                handleTriageDecision(reqId, 'ask_client')
+                              }
+                              onSpotlightClauses={handleSpotlightClauses}
+                            />
+                          )}
+
+                          <BucketSection
+                            requirements={displayResult.requirements}
+                            missingDecisions={displayResult.missingDecisions}
+                            activeClauseIds={activeClauseIds}
+                            undoableReqIds={
+                              isReadOnlySnapshot
+                                ? []
+                                : triageUndoStack.map((item) => item.reqId)
+                            }
+                            onUndoTriage={
+                              isReadOnlySnapshot ? undefined : handleUndoTriage
+                            }
+                            onSpotlightClauses={handleSpotlightClauses}
+                            onUpdateMissingDecision={
+                              handleUpdateMissingDecision
+                            }
+                          />
+                        </>
+                      )}
+
+                      {activeTab === 'reply' && (
+                        <ClientQuestions
+                          questions={displayResult.questions}
+                          presetId={displayResult.presetId}
+                          diffSummary={displayResult.diffSummary}
+                          turnNumber={displayResult.turnNumber}
+                          includeSetupContent={includeSetupContent}
+                          includeDesignRefs={includeDesignRefs}
+                          excludedQuestionIds={excludedQuestionIds}
+                          onToggleSetupContent={() =>
+                            setIncludeSetupContent((prev) => !prev)
+                          }
+                          onToggleDesignRefs={() =>
+                            setIncludeDesignRefs((prev) => !prev)
+                          }
+                          onToggleQuestionIncluded={
+                            handleToggleQuestionIncluded
+                          }
+                          onUpdateQuestion={handleUpdateQuestion}
+                          onDeleteQuestion={handleDeleteQuestion}
+                          onAddQuestion={handleAddQuestion}
+                          onSpotlightClauses={handleSpotlightClauses}
+                        />
+                      )}
+                    </div>
+                  </section>
+                </div>
+              </div>
+            )
           )}
-        </div>
-      )}
+        </main>
 
-      {/* Quiet Footer */}
-      <footer className="mt-auto border-t border-zinc-200/70 px-4 py-3.5 text-center text-xs text-zinc-400 dark:border-zinc-900 dark:text-zinc-500">
-        <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-x-3 gap-y-1">
-          <span>Saved privately in your browser</span>
-          {result && (
-            <>
-              <span aria-hidden="true">·</span>
+        {/* Verification Details Modal (Opened from quiet footer link) */}
+        <AuditInspectorModal
+          isOpen={isAuditModalOpen}
+          result={displayResult}
+          onClose={() => setIsAuditModalOpen(false)}
+        />
+
+        {/* Custom Scoping Pillars Modal */}
+        <PresetEditorModal
+          isOpen={isPresetEditorOpen}
+          presetId={activeEditorPresetId}
+          initialPillars={activeEditorPillars}
+          isCustomized={isPresetCustomized(activeEditorPresetId, presetStore)}
+          onSave={handleSaveCustomPillars}
+          onResetDefaults={handleResetPresetDefaults}
+          onClose={() => setIsPresetEditorOpen(false)}
+        />
+
+        {/* Zero-Layout-Shift Floating Bottom Toast */}
+        {toast && (
+          <div
+            role="status"
+            className="animate-toast-in fixed bottom-5 left-1/2 z-50 flex items-center gap-3 rounded-full bg-zinc-900 px-4 py-2 text-[13px] font-medium text-white shadow-lg dark:bg-zinc-100 dark:text-zinc-950"
+          >
+            <span>{toast.message}</span>
+            {toast.onUndo && (
               <button
                 type="button"
-                onClick={() => setIsAuditModalOpen(true)}
-                className="font-medium text-zinc-500 underline-offset-4 transition hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-200"
+                onClick={toast.onUndo}
+                className="inline-flex items-center gap-1 rounded-full bg-white/15 px-2.5 py-0.5 text-xs font-semibold text-white transition hover:bg-white/25 dark:bg-zinc-900/10 dark:text-zinc-950 dark:hover:bg-zinc-900/20"
               >
-                How was this analyzed?
+                <Undo2 className="h-3 w-3" aria-hidden="true" />
+                <span>{toast.undoLabel ?? 'Undo'}</span>
               </button>
-            </>
-          )}
-          <span aria-hidden="true">·</span>
-          <span>Scoping aid, not legal counsel</span>
-        </div>
-      </footer>
-    </div>
+            )}
+          </div>
+        )}
+
+        {/* Quiet Footer */}
+        <footer className="mt-auto border-t border-zinc-200/70 px-4 py-3.5 text-center text-xs text-zinc-400 dark:border-zinc-900 dark:text-zinc-500">
+          <div className="mx-auto flex max-w-7xl flex-wrap items-center justify-center gap-x-3 gap-y-1">
+            <span>
+              {isReadOnlySnapshot
+                ? 'Read-only URL snapshot'
+                : 'Saved privately in your browser'}
+            </span>
+            {displayResult && !isClientSafeSnapshot && (
+              <>
+                <span aria-hidden="true">·</span>
+                <button
+                  type="button"
+                  onClick={() => setIsAuditModalOpen(true)}
+                  className="font-medium text-zinc-500 underline-offset-4 transition hover:text-zinc-900 hover:underline dark:text-zinc-400 dark:hover:text-zinc-200"
+                >
+                  How was this analyzed?
+                </button>
+              </>
+            )}
+            <span aria-hidden="true">·</span>
+            <span>Scoping aid, not legal counsel</span>
+          </div>
+        </footer>
+      </div>
+
+      {/* Print-Ready A4 Proposal Sheet (hidden on screen, shown on print) */}
+      {displayResult && !shareDecodeError && (
+        <PrintableBriefSheet
+          result={displayResult}
+          isClientSafe={isClientSafeSnapshot}
+        />
+      )}
+    </>
   );
 }

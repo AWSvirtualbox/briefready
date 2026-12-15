@@ -262,7 +262,10 @@ export function formatBriefAsMarkdown(result: BriefAnalysisResult): string {
 
   lines.push('---');
   lines.push('### Original Client Message');
-  lines.push(result.rawInput.trim());
+  lines.push(
+    result.rawInput.trim() ||
+      '_Original client message transcript omitted in shared snapshot._'
+  );
   lines.push('');
   lines.push('_Prepared with BriefReady._');
 
@@ -377,7 +380,10 @@ export function formatBriefAsPlainText(result: BriefAnalysisResult): string {
 
   lines.push('ORIGINAL CLIENT MESSAGE');
   lines.push('-'.repeat(23));
-  lines.push(result.rawInput.trim());
+  lines.push(
+    result.rawInput.trim() ||
+      '(Original client message transcript omitted in shared snapshot.)'
+  );
 
   return lines.join('\n');
 }

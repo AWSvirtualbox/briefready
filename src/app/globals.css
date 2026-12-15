@@ -20,6 +20,34 @@
   body {
     @apply bg-zinc-50 text-zinc-900 antialiased selection:bg-zinc-900 selection:text-white dark:bg-zinc-950 dark:text-zinc-100 dark:selection:bg-zinc-100 dark:selection:text-zinc-950;
   }
+
+  @media print {
+    html,
+    html.dark {
+      color-scheme: light;
+      background-color: #ffffff;
+      color: #09090b;
+    }
+
+    body {
+      background-color: #ffffff;
+      color: #09090b;
+      print-color-adjust: exact;
+      -webkit-print-color-adjust: exact;
+    }
+
+    * {
+      print-color-adjust: exact;
+      -webkit-print-color-adjust: exact;
+    }
+  }
+}
+
+@media print {
+  @page {
+    size: A4;
+    margin: 14mm 12mm;
+  }
 }
 
 @keyframes clauseWash {

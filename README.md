@@ -2,6 +2,10 @@
 
 Evidence-anchored client brief reviewer that converts unstructured client messages (WhatsApp exports, emails, DMs, and Hinglish chats) into clause-indexed scope, missing-decision audits, multi-turn diff reconciliations, client reply drafts, URL-encoded snapshots, and printable A4 scope sheets without assuming unstated requirements.
 
+**Live Demo:** [briefready-three-pied.vercel.app](https://briefready-three-pied.vercel.app)
+
+![BriefReady landing page](docs/screenshots/hero-light.png)
+
 ## Core Features
 
 - **5 Domain Presets & Auto-Classification:** Audits 5 universal pillars (`pages_scope`, `core_features`, `content_owner`, `deadline`, `definition_of_done`) across `general`, `marketing_site`, `web_app_mvp`, `ecommerce`, and `service_booking`. Automatically selects the closest preset using weighted domain-intent clusters where payment keywords (`Razorpay`, `UPI`, `Stripe`) assist an already-anchored domain and never classify a booking brief as `ecommerce`.
@@ -12,6 +16,20 @@ Evidence-anchored client brief reviewer that converts unstructured client messag
 - **2-Tab Split-Screen Workspace:** Pairs an editable `SourcePane` (dotted vague-term underlines, hover/tap risk hints, bidirectional clause spotlighting) with **Scope & Risks** (HITL `Needs your call` triage with per-item Undo, inline-editable `Missing details`, `Vague & risky requests`, `Confirmed scope` with explicit `Out of scope` partitioning and 5 engineering complexity badges) and **Client Reply** (live WhatsApp/Email preview, optional `Setup & Content` and `Design References` switches, inline question CRUD, and collapsible resolved questions).
 - **Zero-Backend URL Sharing & A4 Print/PDF Export:** Compresses snapshots into `#b=...` URL hashes via `lz-string` in **Client-Safe View** (default; strips internal risk notes, scope-creep alerts, vague hits, audit logs, and `[C#]`/`P1`/snake_case tags) or **Full Audit View** with a 3-tier URL length budget, read-only `Clone to Workspace`, corrupted-link recovery, and a print-only A4 proposal sheet (`PrintableBriefSheet`) with client sign-off lines.
 - **Model Cascade & Deterministic Offline Parity:** Retries transient Gemini failures (`429`, `502`, `503`, `504`) across a fallback model chain within a `12,000 ms` cascade budget, degrading to deterministic offline analyzers (`runOfflineFallback` / `runOfflineMergeFallback`) that run through the same guardrails, diff engine, and clarity score formula.
+
+## Product Walkthrough
+
+### Scope Audit & Risk Triage
+Underlines vague terms in the original message, calculates a weighted clarity score, flags tentative features for triage, and tracks missing decisions.
+
+![BriefReady scope audit and risk triage](docs/screenshots/scope-audit.png)
+
+### Client Follow-Up Generator
+Builds a ready-to-send WhatsApp or Email reply in Crisp English or Friendly Hinglish with toggleable question groups and one-click copy.
+
+![BriefReady WhatsApp and Email client reply generator](docs/screenshots/client-reply.png)
+
+*Sample fixture shown: Turn 1 bakery website brief (`Marketing Site` preset). A4 PDF export is available from the top bar.*
 
 ## Tech Stack
 
